@@ -4,8 +4,8 @@ Três camadas, da mais barata para a mais próxima do uso real. **Nenhuma delas 
 
 | Camada | Comando | Depende de | O que cobre |
 |---|---|---|---|
-| Unidade | `npm test` | Nada externo | Formato de cena (TSF), formato de geração (TSF-G) e compilação, validador, catálogo, cofre e redação de segredos, redirecionamento seguro, montagem da chamada ao modelo, contraste WCAG dos tokens de tema (ver `docs/design/DESIGN_TOKENS.md`) |
-| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim |
+| Unidade | `npm test` | Nada externo | Formato de cena (TSF), formato de geração (TSF-G) e compilação, validador, catálogo, cofre e redação de segredos, redirecionamento seguro, montagem da chamada ao modelo, contraste WCAG dos tokens de tema (ver `docs/design/DESIGN_TOKENS.md`), lógica do formulário de perfis de geração (o que é enviado, teto do limite de tokens, custo por chamada) |
+| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim, edição de perfis de geração (validação, permissão e auditoria) |
 | Tipos e build | `npm run typecheck` e `npm run build` | Nada externo | Tipos estritos e build de produção |
 
 `npm run test:e2e` está configurado, mas ainda não há cenários de navegador no repositório (`tests/e2e` está vazio).

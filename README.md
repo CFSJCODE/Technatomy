@@ -16,11 +16,12 @@ gerada ou refinada por IA a partir de um pedido em texto.
 | Atlas | `/atlas` | Catálogo de peças e conceitos; cada entrada abre a peça no contexto da máquina |
 | Knowledge Center | `/knowledge` | De onde vêm os números e como o formato de cena funciona |
 | Projetos | `/dashboard` | Projetos, versões e gerações do usuário |
-| Control Center | `/admin` | Saúde do ambiente, chave da Anthropic, usuários, perfis de geração e trilha de auditoria |
+| Control Center | `/admin` | Saúde do ambiente, chave da Anthropic, usuários, edição dos perfis de geração (modelo, esforço, limite de tokens, habilitado ou não) e trilha de auditoria |
 | Configuração inicial | `/setup` | Cria o primeiro administrador. Só funciona enquanto o banco não tem nenhum usuário |
 
-O que ainda falta: criar e convidar usuários pela tela, editar perfis de geração, prompts e skills pela tela,
-conversa dedicada com a IA, envio de documentos, lixeira com restauração e testes de navegador no repositório.
+O que ainda falta: criar e convidar usuários pela tela, escolher o perfil padrão e habilitar modelos pela tela,
+editar prompts e skills pela tela, conversa dedicada com a IA, envio de documentos, lixeira com restauração e
+testes de navegador no repositório.
 
 ## Três decisões que sustentam o resto
 

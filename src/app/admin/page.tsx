@@ -5,9 +5,12 @@ import { requirePageUser } from "@/server/auth/current";
 import { asSystem, withContext } from "@/server/db";
 import { listCredentials } from "@/server/ai/credentials";
 import { getAiSettings, monthSpendUsd } from "@/server/ai/settings";
+import { listProfilesForAdmin } from "@/server/ai/profiles";
+import { callTimeLimitSeconds } from "@/server/ai/runner";
 import { can } from "@/server/auth/rbac";
 import { runHealthChecks } from "@/server/health";
 import { CredentialsPanel } from "./credentials-panel";
+import { ProfileEditor } from "./profiles-panel";
 
 export const metadata = { title: "Control Center · Technatomy" };
 
@@ -148,23 +151,40 @@ async function UsersTab() {
   );
 }
 
+/** O mesmo arredondamento do Studio: o texto nunca promete mais tempo do que o ambiente dá. */
+const limitText = (seconds: number) => (seconds >= 60 ? `cerca de ${Math.floor(seconds / 60)} min` : "menos de 1 min");
+
 async function ProfilesTab({ ctx }: { ctx: Ctx }) {
-  const rows = await withContext(ctx, (tx) => tx<{ id: string; name: string; description: string; model: string; effort: string; max_tokens: number; enabled: boolean }[]>`
-    select id, name, description, model, effort, max_tokens, enabled from generation_profiles order by id`);
+  const { profiles, models, defaultProfile } = await withContext(ctx, async (tx) => ({
+    ...(await listProfilesForAdmin(tx)), defaultProfile: (await getAiSettings(tx)).defaultProfile,
+  }));
+  const limit = callTimeLimitSeconds();
   return (
-    <ul className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-      {rows.map((p) => (
-        <li key={p.id} className="rounded-[10px] border border-[var(--tn-border)] bg-[var(--tn-surface-1)] p-5">
-          <p className="flex items-center justify-between"><span className="font-semibold">{p.name}</span><span className="text-xs text-[var(--tn-text-muted)]">{p.enabled ? "✓ ativo" : "⊘ desativado"}</span></p>
-          <p className="mt-1 text-sm text-[var(--tn-text-muted)]">{p.description}</p>
-          <dl className="mt-3 grid grid-cols-3 gap-2 font-mono text-xs">
-            <div><dt className="text-[var(--tn-text-subtle)]">modelo</dt><dd className="truncate">{p.model}</dd></div>
-            <div><dt className="text-[var(--tn-text-subtle)]">esforço</dt><dd>{p.effort}</dd></div>
-            <div><dt className="text-[var(--tn-text-subtle)]">máx. tokens</dt><dd>{p.max_tokens.toLocaleString("pt-BR")}</dd></div>
-          </dl>
-        </li>
-      ))}
-    </ul>
+    <div>
+      <div className="max-w-3xl">
+        <h2 className="text-lg font-semibold">Perfis de geração</h2>
+        <p className="mt-1 text-sm text-[var(--tn-text-muted)]">
+          Cada perfil define o modelo, o esforço de raciocínio e o limite de tokens de saída de uma geração. No Studio, quem gera escolhe entre os perfis habilitados, e o perfil padrão já vem selecionado. Esforço maior consome mais tokens e leva mais tempo. Uma geração que passa do limite de tokens do perfil falha depois de já ter consumido créditos.
+          {limit !== null && ` Neste ambiente uma geração tem ${limitText(limit)} para terminar. Se passar disso ela é interrompida, e o que já foi processado também consome créditos.`}
+        </p>
+        {!profiles.some((p) => p.enabled) && (
+          <div className="mt-4 flex gap-3 rounded-lg border border-[var(--tn-border)] bg-[var(--tn-surface-1)] p-4">
+            <CircleAlert size={18} className="mt-0.5 shrink-0 text-[var(--tn-warning)]" aria-hidden />
+            <div>
+              <p className="font-medium">Geração indisponível</p>
+              <p className="text-sm text-[var(--tn-text-muted)]">Nenhum perfil de geração está habilitado, por isso não é possível gerar agora. Habilite pelo menos um perfil abaixo.</p>
+            </div>
+          </div>
+        )}
+      </div>
+      <ul className="mt-8 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {profiles.map((p) => (
+          <li key={p.id} className="rounded-lg border border-[var(--tn-border)] bg-[var(--tn-surface-1)] p-5">
+            <ProfileEditor profile={p} models={models} isDefault={p.id === defaultProfile} />
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

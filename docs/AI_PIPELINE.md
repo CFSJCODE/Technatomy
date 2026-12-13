@@ -45,7 +45,8 @@ O mapeamento dessas etapas para as 18 da diretiva está no cabeçalho de `pipeli
 ## A chamada ao modelo
 
 `generator.ts` usa o SDK oficial em streaming. O modelo, o esforço e o teto de tokens vêm do **perfil de
-geração** escolhido no pedido (tabela `generation_profiles`, editável no Admin). A chamada usa pensamento
+geração** escolhido no pedido (tabela `generation_profiles`, editável no Control Center, aba "Perfis de
+geração"; cada alteração entra na trilha de auditoria com o valor anterior e o novo). A chamada usa pensamento
 adaptativo, saída estruturada com o schema TSF-G, cache de prompt no texto de sistema e, nos modelos que
 aceitam, o fallback de recusa no servidor.
 

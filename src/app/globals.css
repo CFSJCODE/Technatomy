@@ -1,4 +1,90 @@
 @import "tailwindcss";
-/* Tokens provisórios — o design system definitivo vem do protótipo Figma (docs/design/DESIGN_TOKENS.md). */
-:root { color-scheme: dark; --bg: #0a0e14; --fg: #e9f1f5; --accent: #2dd4bf; }
-html, body { background: var(--bg); color: var(--fg); }
+
+/*
+ * Design tokens do Technatomy — fonte única para código (aqui) e Figma (variáveis "Technatomy / tokens").
+ * Contrastes CALCULADOS (WCAG 2.2, fórmula de luminância relativa) — tabela em docs/design/DESIGN_TOKENS.md.
+ * Regras herdadas de docs/design/source: 60/30/10 só no chrome; acento reservado a estado de interação;
+ * nunca estado só por cor; dados científicos usam paletas próprias (viridis/cividis), não estes tokens.
+ */
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --color-bg: var(--tn-bg);
+  --color-surface-1: var(--tn-surface-1);
+  --color-surface-2: var(--tn-surface-2);
+  --color-surface-3: var(--tn-surface-3);
+  --color-border: var(--tn-border);
+  --color-border-input: var(--tn-border-input);
+  --color-fg: var(--tn-text);
+  --color-muted: var(--tn-text-muted);
+  --color-subtle: var(--tn-text-subtle);
+  --color-accent: var(--tn-accent);
+  --color-on-accent: var(--tn-on-accent);
+  --color-focus: var(--tn-focus);
+  --color-danger: var(--tn-danger);
+  --color-warning: var(--tn-warning);
+  --color-success: var(--tn-success);
+  --color-info: var(--tn-info);
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+
+  --ease-out-tn: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+:root, [data-theme="dark"] {
+  color-scheme: dark;
+  --tn-bg: #0a0e14;            /* 60% */
+  --tn-surface-1: #10161e;     /* 30%: rail, painéis */
+  --tn-surface-2: #161e28;
+  --tn-surface-3: #1d2733;
+  --tn-border: #2b3746;        /* decorativo (separadores) */
+  --tn-border-input: #6b7e93;  /* ≥3:1 em todas as superfícies (limites de controles) */
+  --tn-text: #e9f1f5;          /* 13.2–16.9:1 */
+  --tn-text-muted: #a3b3c2;    /* 7.0–9.0:1 */
+  --tn-text-subtle: #7d8fa0;   /* 4.5–5.8:1 */
+  --tn-accent: #2dd4bf;        /* ≤10%: seleção, foco, ação primária */
+  --tn-on-accent: #0a0e14;     /* 10.4:1 sobre o acento */
+  --tn-focus: #5eead4;
+  --tn-danger: #f87171;
+  --tn-warning: #fbbf24;
+  --tn-success: #4ade80;
+  --tn-info: #60a5fa;
+  --tn-glass: rgb(16 22 30 / 0.88); /* Acrylic: só painéis flutuantes sobre o 3D, opacidade 85–90% */
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --tn-bg: #f6f8fa;
+  --tn-surface-1: #ffffff;
+  --tn-surface-2: #eef2f5;
+  --tn-surface-3: #e3e9ee;
+  --tn-border: #d5dde4;
+  --tn-border-input: #6e7c8a;
+  --tn-text: #0d1620;
+  --tn-text-muted: #3e4c5a;
+  --tn-text-subtle: #566574;
+  --tn-accent: #0b6b63;
+  --tn-on-accent: #ffffff;
+  --tn-focus: #0b6b63;
+  --tn-danger: #b42318;
+  --tn-warning: #8a5a00;
+  --tn-success: #1a6f35;
+  --tn-info: #1d5fbf;
+  --tn-glass: rgb(255 255 255 / 0.9);
+}
+
+html, body { background: var(--tn-bg); color: var(--tn-text); }
+body { font-family: var(--font-sans); font-size: 14px; line-height: 1.5; }
+
+:focus-visible { outline: 2px solid var(--tn-focus); outline-offset: 2px; }
+
+/* motion: micro 200ms / painéis 300ms / grandes ≤600ms; só transform e opacity */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+
+.tn-glass { background: var(--tn-glass); backdrop-filter: blur(14px); }
+@supports not (backdrop-filter: blur(1px)) { .tn-glass { background: var(--tn-surface-1); } }

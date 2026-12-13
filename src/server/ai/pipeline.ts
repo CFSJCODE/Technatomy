@@ -1,0 +1,151 @@
+/**
+ * Pipeline de geração (executado SOMENTE no worker, nunca na requisição HTTP).
+ *
+ * Mapeamento das 18 etapas da diretiva (§9) — o que é feito pela IA (uma chamada estruturada)
+ * e o que é determinístico:
+ *   IA (1 chamada, schema TSF-G): 1 interpretar pedido · 2 identificar sistema · 3 subsistemas · 4 componentes
+ *     · 5 hierarquia · 6 materiais · 7 conexões · 8 movimentos · 9 animações · 10 sequências · 11 nível científico
+ *     · 12 premissas/incertezas.
+ *   Código: 13 compilar/normalizar (compile.ts) · 14 validar estrutura+ciência (validate.ts) · 15 reparar com a IA
+ *     se houver erros · 16 versionar · 17 registrar uso/custo · 18 disponibilizar ao visualizador.
+ */
+import { asSystem } from "../db";
+import { DEFAULT_PROMPTS, PROMPT_KEYS, renderPrompt } from "@/ai/prompts";
+import { compileGenerated, decompileScene } from "@/ai/compile";
+import { estimateCostUsd } from "@/ai/models";
+import type { GeneratedScene } from "@/ai/generation-schema";
+import { validateScene, type Issue } from "@/scene/validate";
+import { TechnatomyScene } from "@/scene/schema";
+import { getAiSettings } from "./settings";
+import { recordStep, type ClaimedJob } from "./jobs";
+import type { Effort, GenerationResult, SceneGenerator } from "./generator";
+import { describeApiError } from "./credentials";
+import { redactSecrets } from "../crypto/vault";
+
+export class PipelineError extends Error {
+  constructor(message: string, public retryable = false) { super(message); }
+}
+
+interface Profile { id: string; model: string; effort: Effort; max_tokens: number }
+
+async function loadPrompt(key: string): Promise<{ content: string; versionId: string | null }> {
+  const [row] = await asSystem((tx) => tx<{ content: string; id: string }[]>`
+    select v.content, v.id from prompt_templates t join prompt_versions v on v.id = t.active_version_id where t.key = ${key}`);
+  if (row) return { content: row.content, versionId: row.id };
+  const def = DEFAULT_PROMPTS[key];
+  if (!def) throw new PipelineError(`Prompt ${key} ausente.`);
+  return { content: def.content, versionId: null };
+}
+
+/** Neutraliza tentativas de fechar a tag de dados e "sair" do bloco do usuário. */
+const fence = (s: string) => s.replace(/<\/?(descricao_do_usuario|alteracao_pedida|cena_atual|problemas)>/gi, "[tag removida]");
+
+export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: { timeoutMs: number; maxRetries: number }) => Promise<SceneGenerator>) {
+  const settings = await asSystem(getAiSettings);
+
+  const ctx = await recordStep(null, job.id, "context", async () => {
+    const [profile] = await asSystem((tx) => tx<Profile[]>`select id, model, effort, max_tokens from generation_profiles where id = ${job.profile} and enabled`);
+    if (!profile) throw new PipelineError(`Perfil de geração "${job.profile}" indisponível.`);
+    const [price] = await asSystem((tx) => tx<{ input: string; output: string }[]>`
+      select input_usd_per_mtok::text as input, output_usd_per_mtok::text as output from ai_models where id = ${profile.model}`);
+    let baseScene: TechnatomyScene | null = null;
+    if (job.mode === "refine" && job.base_version_id) {
+      const [v] = await asSystem((tx) => tx<{ tsf: unknown }[]>`select tsf from scene_versions where id = ${job.base_version_id}`);
+      baseScene = TechnatomyScene.parse(v?.tsf);
+    }
+    const [system, task, repair] = await Promise.all([
+      loadPrompt(PROMPT_KEYS.system), loadPrompt(job.mode === "refine" ? PROMPT_KEYS.refine : PROMPT_KEYS.create), loadPrompt(PROMPT_KEYS.repair),
+    ]);
+    return {
+      value: { profile, price: price ? { input: Number(price.input), output: Number(price.output) } : null, baseScene, system, task, repair },
+      detail: { profile: profile.id, model: profile.model, effort: profile.effort, promptVersions: [system.versionId, task.versionId] },
+    };
+  });
+
+  const generator = await makeGenerator({ timeoutMs: settings.timeoutMs, maxRetries: settings.maxRetries });
+
+  const call = async (step: string, user: string): Promise<GeneratedScene> =>
+    recordStep(null, job.id, step, async () => {
+      let r: GenerationResult;
+      try {
+        r = await generator.generate({ system: ctx.system.content, user, model: ctx.profile.model, effort: ctx.profile.effort, maxTokens: ctx.profile.max_tokens });
+      } catch (e) {
+        const detail = describeApiError(e);
+        await logUsage(job, ctx.profile.model, null, 0, false, detail);
+        throw new PipelineError(detail, /^(429|5\d\d)|conexão|Tempo esgotado/.test(detail));
+      }
+      const cost = estimateCostUsd(r.usage, ctx.price);
+      await logUsage(job, r.servedModel, r, cost, !!r.output, r.output ? null : `stop_reason=${r.stopReason}`);
+      if (r.stopReason === "refusal") throw new PipelineError(`O modelo recusou este pedido (categoria: ${r.refusalCategory ?? "não informada"}). Reformule a descrição.`);
+      if (r.stopReason === "max_tokens") throw new PipelineError("A cena excedeu o limite de tokens do perfil. Use um perfil com mais tokens ou peça menos detalhes.");
+      if (!r.output) throw new PipelineError(`Resposta sem saída estruturada válida (stop_reason=${r.stopReason}).`);
+      return {
+        value: r.output,
+        detail: { model: r.servedModel, fallbackUsed: r.fallbackUsed, inputTokens: r.usage.input, outputTokens: r.usage.output, cacheRead: r.usage.cacheRead, costUsd: cost, latencyMs: r.latencyMs, components: r.output.components.length },
+      };
+    });
+
+  const vars = {
+    language: settings.language,
+    profile: `${ctx.profile.id} (esforço ${ctx.profile.effort})`,
+    prompt: fence(job.prompt),
+    scene: ctx.baseScene ? fence(JSON.stringify(decompileScene(ctx.baseScene))) : "",
+  };
+  let generated = await call("generate", renderPrompt(ctx.task.content, vars));
+
+  const sceneId = ctx.baseScene?.id ?? `p-${job.project_id.slice(0, 8)}`;
+  const compileAndValidate = (g: GeneratedScene, step: string) =>
+    recordStep(null, job.id, step, async () => {
+      const { scene, report: compileReport } = compileGenerated(g, sceneId);
+      const validation = validateScene(scene);
+      const errors = validation.issues.filter((i) => i.severity === "error");
+      return {
+        value: { scene, validation, errors },
+        status: errors.length ? "warning" : "ok",
+        detail: { compile: compileReport, errors: errors.length, warnings: validation.issues.filter((i) => i.severity === "warning").length, stats: validation.stats },
+      };
+    });
+
+  let result = await compileAndValidate(generated, "validate");
+  for (let attempt = 1; result.errors.length && attempt <= settings.repairAttempts; attempt++) {
+    const issues = result.errors.slice(0, 40).map((i: Issue) => `- [${i.code}] ${i.path}: ${i.message}`).join("\n");
+    const repairUser = `${renderPrompt(ctx.task.content, vars)}\n\n<resposta_anterior>\n${JSON.stringify(generated)}\n</resposta_anterior>\n\n${renderPrompt(ctx.repair.content, { issues })}`;
+    generated = await call(`repair_${attempt}`, repairUser);
+    result = await compileAndValidate(generated, `validate_${attempt + 1}`);
+  }
+  if (result.errors.length || !result.validation.scene) {
+    throw new PipelineError(`A cena gerada não passou na validação: ${result.errors.slice(0, 3).map((e) => e.message).join("; ")}`);
+  }
+
+  return recordStep(null, job.id, "persist", async () => {
+    const versionId = await asSystem(async (tx) => {
+      const [{ next }] = (await tx<{ next: number }[]>`select coalesce(max(version), 0) + 1 as next from scene_versions where project_id = ${job.project_id}`) as unknown as [{ next: number }];
+      const [v] = await tx<{ id: string }[]>`
+        insert into scene_versions (project_id, version, tsf, validation, source, message, generation_job_id, created_by)
+        values (${job.project_id}, ${next}, ${tx.json(result.validation.scene as never)}, ${tx.json({ issues: result.validation.issues, stats: result.validation.stats } as never)},
+          'ai', ${job.prompt.slice(0, 200)}, ${job.id}, ${job.user_id})
+        returning id`;
+      await tx`update projects set current_version_id = ${v!.id}, updated_at = now(),
+        title = case when title = 'Novo projeto' then ${result.validation.scene!.title} else title end,
+        domain = ${result.validation.scene!.domain} where id = ${job.project_id}`;
+      await tx`update generation_jobs set status = 'succeeded', result_version_id = ${v!.id}, finished_at = now(), error = null where id = ${job.id}`;
+      return v!.id;
+    });
+    return { value: versionId, detail: { versionId } };
+  });
+}
+
+async function logUsage(job: ClaimedJob, model: string, r: GenerationResult | null, cost: number, ok: boolean, error: string | null) {
+  await asSystem((tx) => tx`insert into usage_events (user_id, job_id, kind, model, input_tokens, output_tokens, cache_read_tokens, cost_usd, latency_ms, ok, error)
+    values (${job.user_id}, ${job.id}, ${job.mode === "refine" ? "refine" : "generation"}, ${model}, ${r?.usage.input ?? 0}, ${r?.usage.output ?? 0},
+      ${r?.usage.cacheRead ?? 0}, ${cost}, ${r?.latencyMs ?? null}, ${ok}, ${error ? redactSecrets(error).slice(0, 500) : null})`);
+}
+
+/** Finaliza um job que falhou: reenfileira se o erro é transitório e há tentativas, senão marca failed. */
+export async function failJob(job: ClaimedJob, e: unknown) {
+  const pe = e instanceof PipelineError ? e : new PipelineError("Erro interno no pipeline de geração.");
+  if (!(e instanceof PipelineError)) console.error(JSON.stringify({ level: "error", job: job.id, error: redactSecrets(String(e instanceof Error ? e.stack : e)) }));
+  const retry = pe.retryable && job.attempts < job.max_attempts;
+  await asSystem((tx) => tx`update generation_jobs set status = ${retry ? "queued" : "failed"}, locked_by = null, locked_at = null,
+    error = ${redactSecrets(pe.message).slice(0, 500)}, finished_at = ${retry ? null : new Date()} where id = ${job.id}`);
+}

@@ -31,6 +31,7 @@ export default async function Home() {
 
       <nav className="mt-8 flex gap-4">
         <Link href="/lab/viewer" className="rounded-[6px] bg-[var(--tn-accent)] px-4 py-2 font-medium text-[var(--tn-on-accent)]">Abrir o visualizador 3D</Link>
+        <a href="/admin" className="rounded-[6px] border border-[var(--tn-border-input)] px-4 py-2">Control Center</a>
         <a href="/api/health" className="rounded-[6px] border border-[var(--tn-border-input)] px-4 py-2">Status em JSON</a>
       </nav>
     </main>

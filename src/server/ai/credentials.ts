@@ -38,9 +38,14 @@ export async function storeCredential(tx: Tx, input: { apiKey: string; label: st
   return id;
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function revokeCredential(tx: Tx, id: string, actorId: string, ip?: string) {
+  // Um id que não é UUID não é de nenhuma credencial: o banco o recusaria com erro, e a rota responderia 500.
+  if (!UUID.test(id)) return false;
   const r = await tx`update ai_credentials set status = 'revoked', revoked_at = now() where id = ${id} and revoked_at is null`;
-  await audit(tx, { actorId, action: "credential.revoked", targetType: "ai_credential", targetId: id, ip });
+  // Sem nada revogado (id desconhecido ou já revogada) não há o que registrar.
+  if (r.count > 0) await audit(tx, { actorId, action: "credential.revoked", targetType: "ai_credential", targetId: id, ip });
   return r.count > 0;
 }
 

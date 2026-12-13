@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -6,7 +7,9 @@ export const metadata: Metadata = {
   description: "Explore. Disassemble. Understand.",
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // Renderização dinâmica: o Next só aplica o nonce da CSP (gerado no proxy) a páginas dinâmicas.
+  await connection();
   return (
     <html lang="pt-BR">
       <body className="antialiased">{children}</body>

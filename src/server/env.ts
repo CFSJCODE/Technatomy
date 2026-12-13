@@ -13,6 +13,10 @@ export const serverEnv = {
     if (key.length !== 32) throw new Error("TECHNATOMY_MASTER_KEY deve ter 32 bytes em base64");
     return key;
   },
-  get appOrigin() { return process.env.APP_ORIGIN ?? "http://localhost:3000"; },
+  get appOrigin() {
+    if (process.env.APP_ORIGIN) return process.env.APP_ORIGIN;
+    if (process.env.VERCEL_URL) return `https://${process.env.VERCEL_URL}`;
+    return "http://localhost:3000";
+  },
   get isProduction() { return process.env.NODE_ENV === "production"; },
 };

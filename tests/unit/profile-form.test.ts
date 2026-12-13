@@ -223,6 +223,28 @@ describe("o cartão de um perfil, passo a passo", () => {
     expect(card.changedElsewhere).toBe(true);
   });
 
+  it("o aviso continua depois do envio que termina, enquanto outra alteração segue pendente", () => {
+    // O aviso acendeu durante o envio do esforço; o limite digitado ainda não foi enviado e continua em conflito.
+    const card = run(
+      effortHigh, sendEffort, { type: "edit", part: { maxTokens: "20000" } },
+      { type: "incoming", values: { ...saved, effort: "high", enabled: false } },
+      { type: "saved" },
+    );
+    expect(pending(card)).toEqual({ maxTokens: 20000 });
+    expect(card.changedElsewhere).toBe(true);
+  });
+
+  it("a atualização atrasada do primeiro de dois salvamentos seguidos não acende o aviso", () => {
+    // A página ainda traz o esforço do primeiro envio quando o segundo já está a caminho: ninguém mais mexeu.
+    const card = run(
+      effortHigh, sendEffort, { type: "saved" },
+      { type: "edit", part: { effort: "low" } }, { type: "send", changes: { effort: "low" } },
+      { type: "incoming", values: { ...saved, effort: "high" } },
+    );
+    expect(card.changedElsewhere).toBe(false);
+    expect(card.sending).toEqual({ effort: "low" });
+  });
+
   it("o aviso continua enquanto a alteração pendente continua, e some quando o cartão salva", () => {
     const warned = run({ type: "edit", part: { maxTokens: "20000" } }, { type: "incoming", values: { ...saved, enabled: false } });
     const edited = reduceCard(warned, { type: "edit", part: { effort: "low" } });

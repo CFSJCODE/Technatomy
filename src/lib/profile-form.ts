@@ -88,15 +88,16 @@ export function reduceCard(card: Card, action: CardAction): Card {
     }
     case "incoming": {
       if (sameValues(card.seen, action.values)) return card;
-      // O que o servidor deveria ter pelo que este cartão sabe: o gravado, mais o próprio envio ainda em andamento.
-      const elsewhere = !sameValues({ ...card.saved, ...card.sending }, action.values);
+      // O que o servidor deveria ter pelo que este cartão sabe: o gravado, ou ele mais o próprio envio em andamento.
+      // A atualização atrasada de um salvamento anterior traz exatamente o gravado: ninguém mais mexeu.
+      const elsewhere = !sameValues(card.saved, action.values) && !sameValues({ ...card.saved, ...card.sending }, action.values);
       const { saved, draft } = adoptIncoming(card, action.values);
       const pending = hasPending(draft, saved);
       return {
         ...card, seen: action.values, saved, draft,
         // Um erro fala de uma alteração pendente: sem ela, não há mais o que ele diga.
         result: !pending && card.result?.kind === "error" ? null : card.result,
-        changedElsewhere: pending && elsewhere,
+        changedElsewhere: pending && (elsewhere || card.changedElsewhere),
       };
     }
     case "nothing":
@@ -104,7 +105,11 @@ export function reduceCard(card: Card, action: CardAction): Card {
     case "send":
       return { ...card, sending: action.changes, result: null, nothingToSave: false };
     case "saved":
-      return { ...card, saved: { ...card.saved, ...card.sending }, sending: null, result: { kind: "ok" }, changedElsewhere: false };
+      {
+        // O aviso fala de uma alteração pendente em conflito: se o cartão ainda tem alguma depois do envio, ele fica.
+        const savedNow = { ...card.saved, ...card.sending };
+        return { ...card, saved: savedNow, sending: null, result: { kind: "ok" }, changedElsewhere: card.changedElsewhere && hasPending(card.draft, savedNow) };
+      }
     case "failed":
       return { ...card, sending: null, result: { kind: "error", text: action.text } };
   }

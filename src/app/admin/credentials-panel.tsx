@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "@/components/api";
+import { btn, field, PasswordConfirm, reauth, ResultMessage, primaryBtn, type Message } from "./admin-form";
 
 type Cred = { id: string; label: string; keyHint: string; status: string; revoked: boolean; createdAt: string; lastValidatedAt: string | null; lastError: string | null };
 
@@ -12,21 +13,13 @@ const STATUS: Record<string, { icon: string; text: string; color: string }> = {
   revoked: { icon: "—", text: "Revogada", color: "var(--tn-text-subtle)" },
 };
 
-const field = "mt-1 w-full rounded-[6px] border border-[var(--tn-border-input)] bg-[var(--tn-surface-2)] px-3 py-2";
-const btn = "rounded-[6px] px-3 py-2 font-medium disabled:opacity-60";
-
 export function CredentialsPanel({ credentials, canManage }: { credentials: Cred[]; canManage: boolean }) {
   const router = useRouter();
-  const [msg, setMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [msg, setMsg] = useState<Message | null>(null);
   const [busy, setBusy] = useState(false);
   const [ack, setAck] = useState(false);
+  const [revokePassword, setRevokePassword] = useState("");
   const active = credentials.find((c) => !c.revoked);
-
-  /** Operações sensíveis pedem a senha de novo (reautenticação de 10 min no servidor). */
-  async function reauth(password: string) {
-    const r = await api("/api/auth/reauth", { body: { password } });
-    if (!r.ok) throw new Error(r.data.message ?? "Senha incorreta.");
-  }
 
   async function onSave(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -56,13 +49,14 @@ export function CredentialsPanel({ credentials, canManage }: { credentials: Cred
 
   async function onRevoke() {
     if (!active) return;
-    const password = window.prompt("Para revogar, confirme sua senha:");
-    if (!password) return;
+    const password = revokePassword;
+    if (!password) { setMsg({ kind: "error", text: "Digite sua senha para revogar a chave." }); return; }
     setBusy(true); setMsg(null);
     try {
       await reauth(password);
       const r = await api(`/api/admin/credentials/${active.id}`, { method: "DELETE" });
       if (!r.ok) throw new Error(r.data.message ?? "Falha ao revogar.");
+      setRevokePassword("");
       setMsg({ kind: "ok", text: "Chave revogada." });
       router.refresh();
     } catch (err) { setMsg({ kind: "error", text: err instanceof Error ? err.message : "Erro." }); }
@@ -86,13 +80,20 @@ export function CredentialsPanel({ credentials, canManage }: { credentials: Cred
               <button disabled={busy} onClick={() => onTest("auth")} className={`${btn} border border-[var(--tn-border-input)]`}>Testar autenticação (sem custo)</button>
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} /> Entendo que o teste de geração pode gerar uma cobrança mínima</label>
               <button disabled={busy || !ack} onClick={() => onTest("generation")} className={`${btn} border border-[var(--tn-border-input)]`}>Testar geração</button>
-              {canManage && <button disabled={busy} onClick={onRevoke} className={`${btn} text-[var(--tn-danger)]`}>Revogar</button>}
             </div>
+            {canManage && (
+              <div className="mt-4 flex flex-wrap items-end gap-3">
+                <label className="block">Sua senha do Technatomy (para revogar)
+                  <input type="password" autoComplete="current-password" value={revokePassword} onChange={(e) => setRevokePassword(e.target.value)} className={field} />
+                </label>
+                <button type="button" disabled={busy} onClick={onRevoke} className={`${btn} text-[var(--tn-danger)]`}>Revogar</button>
+              </div>
+            )}
           </>
         ) : <p className="mt-2 text-[var(--tn-text-muted)]">Nenhuma chave cadastrada. A geração por IA fica desativada até você cadastrar uma.</p>}
       </section>
 
-      {msg && <p role={msg.kind === "error" ? "alert" : "status"} className={msg.kind === "error" ? "text-[var(--tn-danger)]" : "text-[var(--tn-success)]"}>{msg.kind === "error" ? "⚠ " : "✓ "}{msg.text}</p>}
+      <ResultMessage msg={msg} />
 
       {canManage ? (
         <section aria-labelledby="new">
@@ -101,8 +102,8 @@ export function CredentialsPanel({ credentials, canManage }: { credentials: Cred
           <form method="post" onSubmit={onSave} className="mt-4 space-y-4" autoComplete="off">
             <label className="block">Nome<input name="label" defaultValue="Chave principal" maxLength={80} className={field} /></label>
             <label className="block">Chave da API (sk-ant-…)<input name="apiKey" type="password" required minLength={20} spellCheck={false} autoComplete="off" className={`${field} font-mono`} /></label>
-            <label className="block">Sua senha do Technatomy (confirmação)<input name="password" type="password" required autoComplete="current-password" className={field} /></label>
-            <button disabled={busy} className={`${btn} bg-[var(--tn-accent)] text-[var(--tn-on-accent)]`}>{busy ? "Salvando…" : "Salvar com segurança"}</button>
+            <PasswordConfirm />
+            <button disabled={busy} className={primaryBtn}>{busy ? "Salvando…" : "Salvar com segurança"}</button>
           </form>
         </section>
       ) : <p className="text-sm text-[var(--tn-text-muted)]">Só o Super Administrador pode cadastrar ou revogar a chave.</p>}

@@ -7,11 +7,12 @@ import { listCredentials } from "@/server/ai/credentials";
 import { getAiSettings, monthSpendUsd } from "@/server/ai/settings";
 import { listProfilesForAdmin } from "@/server/ai/profiles";
 import { callTimeLimitSeconds } from "@/server/ai/runner";
-import { can } from "@/server/auth/rbac";
+import { can, canAssignRole } from "@/server/auth/rbac";
 import { runHealthChecks } from "@/server/health";
 import { generationBlocker } from "@/lib/profile-form";
 import { CredentialsPanel } from "./credentials-panel";
 import { ProfileEditor } from "./profiles-panel";
+import { ManageUser, NewUser, type Role as PanelRole } from "./users-panel";
 
 export const metadata = { title: "Control Center · Technatomy" };
 
@@ -29,9 +30,10 @@ const fmt = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "s
 const d = (x: Date | null) => (x ? fmt.format(x) : "—");
 
 /** Technatomy Control Center. */
-export default async function AdminPage({ searchParams }: { searchParams: Promise<{ tab?: string }> }) {
+export default async function AdminPage({ searchParams }: { searchParams: Promise<{ tab?: string; user?: string }> }) {
   const user = await requirePageUser("admin.access", "/admin");
-  const raw = (await searchParams).tab;
+  const query = await searchParams;
+  const raw = query.tab;
   const tab: Tab = TABS.some((t) => t.id === raw) ? (raw as Tab) : "overview";
   const ctx = { userId: user.id, role: user.role };
   return (
@@ -48,7 +50,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
       <div className="px-4 py-6 md:px-8">
         {tab === "overview" && <Overview ctx={ctx} />}
         {tab === "ai" && <AiTab ctx={ctx} canManage={can(user.role, "admin.credentials")} />}
-        {tab === "users" && <UsersTab />}
+        {tab === "users" && <UsersTab me={user} selected={query.user} />}
         {tab === "profiles" && <ProfilesTab ctx={ctx} />}
         {tab === "audit" && <AuditTab ctx={ctx} />}
       </div>
@@ -123,32 +125,54 @@ async function AiTab({ ctx, canManage }: { ctx: Ctx; canManage: boolean }) {
   );
 }
 
-async function UsersTab() {
+const ROLES: PanelRole[] = ["super_admin", "admin", "editor", "viewer"];
+
+async function UsersTab({ me, selected }: { me: { id: string; role: PanelRole }; selected?: string }) {
   // users/sessions não têm RLS (só o servidor acessa); a permissão admin.access já foi exigida pela página
-  const users = await asSystem((tx) => tx<{ id: string; email: string; display_name: string; role: string; status: string; created_at: Date; last_login_at: Date | null; active_sessions: number }[]>`
+  const users = await asSystem((tx) => tx<{ id: string; email: string; display_name: string; role: PanelRole; status: "active" | "blocked"; created_at: Date; last_login_at: Date | null; active_sessions: number }[]>`
     select u.id, u.email, u.display_name, u.role, u.status, u.created_at, u.last_login_at,
       (select count(*)::int from sessions s where s.user_id = u.id and s.revoked_at is null and s.expires_at > now()) as active_sessions
     from users u order by u.created_at limit 500`);
+  // Quem pode mexer em quem é a mesma regra do servidor (canAssignRole); a tela só esconde o que o servidor recusaria.
+  const canManage = can(me.role, "admin.users");
+  const assignable = ROLES.filter((r) => canAssignRole(me.role, r));
+  const manageable = (u: { id: string; role: PanelRole }) => canManage && u.id !== me.id && canAssignRole(me.role, u.role);
+  const chosen = users.find((u) => u.id === selected && manageable(u));
   return (
-    <div className="overflow-x-auto rounded-[10px] border border-[var(--tn-border)]">
-      <table className="w-full text-sm">
-        <thead className="bg-[var(--tn-surface-1)] text-left text-xs text-[var(--tn-text-muted)]">
-          <tr><th className="px-4 py-2.5 font-medium">Nome</th><th className="px-4 py-2.5 font-medium">E-mail</th><th className="px-4 py-2.5 font-medium">Papel</th><th className="px-4 py-2.5 font-medium">Situação</th><th className="px-4 py-2.5 font-medium">Sessões</th><th className="px-4 py-2.5 font-medium">Último acesso</th></tr>
-        </thead>
-        <tbody className="divide-y divide-[var(--tn-border)]">
-          {users.map((u) => (
-            <tr key={u.id}>
-              <td className="px-4 py-2.5 font-medium">{u.display_name}</td>
-              <td className="px-4 py-2.5 text-[var(--tn-text-muted)]">{u.email}</td>
-              <td className="px-4 py-2.5">{ROLE[u.role] ?? u.role}</td>
-              <td className="px-4 py-2.5">{u.status === "active" ? "✓ Ativo" : "⊘ Bloqueado"}</td>
-              <td className="px-4 py-2.5 font-mono">{u.active_sessions}</td>
-              <td className="px-4 py-2.5 text-[var(--tn-text-muted)]">{d(u.last_login_at)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <>
+      <div className="overflow-x-auto rounded-[10px] border border-[var(--tn-border)]">
+        <table className="w-full text-sm">
+          <thead className="bg-[var(--tn-surface-1)] text-left text-xs text-[var(--tn-text-muted)]">
+            <tr><th className="px-4 py-2.5 font-medium">Nome</th><th className="px-4 py-2.5 font-medium">E-mail</th><th className="px-4 py-2.5 font-medium">Papel</th><th className="px-4 py-2.5 font-medium">Situação</th><th className="px-4 py-2.5 font-medium">Sessões</th><th className="px-4 py-2.5 font-medium">Último acesso</th>{canManage && <th className="px-4 py-2.5 font-medium">Ações</th>}</tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--tn-border)]">
+            {users.map((u) => (
+              <tr key={u.id}>
+                <td className="px-4 py-2.5 font-medium">{u.display_name}</td>
+                <td className="px-4 py-2.5 text-[var(--tn-text-muted)]">{u.email}</td>
+                <td className="px-4 py-2.5">{ROLE[u.role] ?? u.role}</td>
+                <td className="px-4 py-2.5">{u.status === "active" ? "✓ Ativo" : "⊘ Bloqueado"}</td>
+                <td className="px-4 py-2.5 font-mono">{u.active_sessions}</td>
+                <td className="px-4 py-2.5 text-[var(--tn-text-muted)]">{d(u.last_login_at)}</td>
+                {canManage && (
+                  <td className="px-4 py-2.5">
+                    {u.id === me.id ? <span className="text-[var(--tn-text-muted)]">Você</span>
+                      : !manageable(u) ? <span className="text-[var(--tn-text-muted)]">Sem permissão</span>
+                      : chosen?.id === u.id ? <span className="font-semibold">Gerenciando</span>
+                      : <Link href={`/admin?tab=users&user=${u.id}`} aria-label={`Gerenciar ${u.display_name}`} className="inline-block py-1 text-[var(--tn-accent)] underline">Gerenciar</Link>}
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {chosen && (
+        <ManageUser key={chosen.id} assignable={assignable}
+          user={{ id: chosen.id, displayName: chosen.display_name, email: chosen.email, role: chosen.role, status: chosen.status, activeSessions: chosen.active_sessions }} />
+      )}
+      {canManage && <NewUser assignable={assignable} />}
+    </>
   );
 }
 

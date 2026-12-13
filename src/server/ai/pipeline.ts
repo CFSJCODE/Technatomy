@@ -27,7 +27,7 @@ export class PipelineError extends Error {
   constructor(message: string, public retryable = false) { super(message); }
 }
 
-interface Profile { id: string; model: string; effort: Effort; max_tokens: number }
+interface Profile { id: string; name: string; enabled: boolean; model: string; effort: Effort; max_tokens: number }
 
 async function loadPrompt(key: string): Promise<{ content: string; versionId: string | null }> {
   const [row] = await asSystem((tx) => tx<{ content: string; id: string }[]>`
@@ -59,8 +59,11 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
   const remaining = () => (opts.deadline === undefined ? Infinity : opts.deadline - Date.now() - DEADLINE_MARGIN_MS);
 
   const ctx = await recordStep(null, job.id, "context", async () => {
-    const [profile] = await asSystem((tx) => tx<Profile[]>`select id, model, effort, max_tokens from generation_profiles where id = ${job.profile} and enabled`);
-    if (!profile) throw new PipelineError(`Perfil de geração "${job.profile}" indisponível.`);
+    // O pedido guarda só o identificador do perfil, sem chave estrangeira: entre o pedido e a execução o perfil pode
+    // ter sido desabilitado ou removido. Quem gerou lê esta mensagem, por isso ela leva o nome do perfil, nunca o id.
+    const [profile] = await asSystem((tx) => tx<Profile[]>`select id, name, enabled, model, effort, max_tokens from generation_profiles where id = ${job.profile}`);
+    if (!profile) throw new PipelineError("O perfil escolhido para esta geração não existe mais. Escolha outro perfil e gere de novo.");
+    if (!profile.enabled) throw new PipelineError(`O perfil de geração "${profile.name}" foi desabilitado antes de esta geração começar. Escolha outro perfil e gere de novo.`);
     const [price] = await asSystem((tx) => tx<{ input: string; output: string }[]>`
       select input_usd_per_mtok::text as input, output_usd_per_mtok::text as output from ai_models where id = ${profile.model}`);
     let baseScene: TechnatomyScene | null = null;

@@ -1,11 +1,14 @@
 /**
- * Edição dos perfis de geração pelo Control Center, contra Postgres real: o que a rota grava, o que ela
- * recusa, o que fica na trilha de auditoria e o que a tela lê. Tudo passa pela RLS no contexto de quem age
- * (administrador ou editor), não pelo contexto de sistema, por isso um mock de banco não verificaria nada.
+ * Edição dos perfis de geração pelo Control Center, contra Postgres real: o que a regra de edição
+ * (updateProfile) grava, o que ela recusa, o que fica na trilha de auditoria e o que a tela lê. Tudo passa pela
+ * RLS no contexto de quem age (administrador ou editor), não pelo contexto de sistema, por isso um mock de
+ * banco não verificaria nada. A rota em si (origem, sessão, permissão do papel, corpo do pedido) está em
+ * profiles-route.test.ts.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { asSystem, withContext } from "@/server/db";
 import { listProfilesForAdmin, updateProfile } from "@/server/ai/profiles";
+import { MAX_TOKENS, MIN_TOKENS } from "@/lib/profile-form";
 import type { Actor } from "@/server/projects";
 import { seedReferenceData } from "@/server/seed";
 import { closeDb, createUser, resetDb } from "./helpers";
@@ -56,6 +59,14 @@ describe("edição de perfis de geração", () => {
     expect((await trail()).map((t) => t.details)).toEqual([{ changes: { effort: { from: "medium", to: "high" } } }]);
     // os outros perfis não são tocados
     expect(await stored("quick")).toEqual({ model: "claude-sonnet-5-5", effort: "low", max_tokens: 16000, enabled: true });
+  });
+
+  it("um pedido que repete valores gravados altera e registra só o campo que mudou de fato", async () => {
+    // é o que chega de um formulário que manda os quatro campos: três iguais aos gravados e um novo
+    const result = await updateProfile(admin, "balanced", { model: "claude-opus-5-5", effort: "high", maxTokens: 32000, enabled: true });
+
+    expect(result).toEqual({ changed: ["effort"] });
+    expect((await trail()).map((t) => t.details)).toEqual([{ changes: { effort: { from: "medium", to: "high" } } }]);
   });
 
   it("recusa um pedido sem nenhum campo, sem registrar nada", async () => {
@@ -113,11 +124,66 @@ describe("edição de perfis de geração", () => {
     expect((await stored("quick"))!.enabled).toBe(false);
   });
 
+  it("o limite gravado pode vir repetido no pedido que desabilita um perfil acima do limite do modelo", async () => {
+    await asSystem((tx) => tx`update ai_models set max_output_tokens = 8000 where id = 'claude-sonnet-5-5'`);
+
+    expect(await updateProfile(admin, "quick", { maxTokens: 16000, enabled: false })).toEqual({ changed: ["enabled"] });
+    expect((await stored("quick"))!.enabled).toBe(false);
+  });
+
   it("um perfil cujo modelo foi desabilitado depois continua editável nos outros campos", async () => {
     await asSystem((tx) => tx`update ai_models set enabled = false where id = 'claude-sonnet-5-5'`);
 
     // o limite passa pela mesma conferência do modelo; ela não pode recusar um modelo que o pedido não trocou
     expect(await updateProfile(admin, "quick", { effort: "medium", maxTokens: 20000 })).toEqual({ changed: ["effort", "maxTokens"] });
+  });
+
+  it("o modelo gravado que foi desabilitado pode vir repetido no pedido que muda o limite", async () => {
+    await asSystem((tx) => tx`update ai_models set enabled = false where id = 'claude-sonnet-5-5'`);
+
+    expect(await updateProfile(admin, "quick", { model: "claude-sonnet-5-5", maxTokens: 20000 })).toEqual({ changed: ["maxTokens"] });
+  });
+
+  it("duas gravações simultâneas em campos diferentes do mesmo perfil ficam as duas gravadas", async () => {
+    // Sem a trava da linha, as duas leem o perfil antigo, e a segunda a gravar devolve o campo da primeira ao
+    // valor anterior. Várias rodadas porque a ordem de chegada ao banco varia de uma para outra.
+    for (let round = 0; round < 8; round++) {
+      await asSystem((tx) => tx`update generation_profiles set effort = 'medium', max_tokens = 32000 where id = 'balanced'`);
+
+      const results = await Promise.all([
+        updateProfile(admin, "balanced", { effort: "max" }),
+        updateProfile(admin, "balanced", { maxTokens: 40000 }),
+      ]);
+
+      expect(results).toEqual([{ changed: ["effort"] }, { changed: ["maxTokens"] }]);
+      expect(await stored("balanced")).toEqual({ model: "claude-opus-5-5", effort: "max", max_tokens: 40000, enabled: true });
+    }
+  });
+
+  it("duas gravações simultâneas no mesmo campo: a última vence e a auditoria encadeia de onde para onde", async () => {
+    for (let round = 0; round < 8; round++) {
+      await asSystem(async (tx) => {
+        await tx`update generation_profiles set effort = 'medium' where id = 'balanced'`;
+        await tx`truncate audit_logs`;
+      });
+
+      await Promise.all([updateProfile(admin, "balanced", { effort: "high" }), updateProfile(admin, "balanced", { effort: "max" })]);
+
+      const steps = (await trail()).map((t) => (t.details as { changes: { effort: { from: string; to: string } } }).changes.effort);
+      expect(steps).toHaveLength(2);
+      expect(steps[0]!.from).toBe("medium");
+      expect(steps[1]!.from).toBe(steps[0]!.to);
+      expect((await stored("balanced"))!.effort).toBe(steps[1]!.to);
+    }
+  });
+
+  it("se o registro de auditoria falha, a alteração do perfil não fica gravada", async () => {
+    // A coluna do endereço é do tipo inet: um texto que não é endereço derruba o insert da auditoria, que roda
+    // depois do update do perfil, na mesma transação.
+    await expect(updateProfile(admin, "quick", { enabled: false }, "isto-nao-e-um-endereco")).rejects.toThrow();
+
+    expect((await stored("quick"))!.enabled).toBe(true);
+    expect(await trail()).toEqual([]);
   });
 
   it("responde 404 para um perfil que não existe", async () => {
@@ -132,6 +198,18 @@ describe("edição de perfis de geração", () => {
 
     expect(await stored("quick")).toEqual({ model: "claude-sonnet-5-5", effort: "low", max_tokens: 16000, enabled: true });
     expect(await trail()).toEqual([]);
+  });
+});
+
+describe("a faixa do limite de tokens", () => {
+  it("a coluna do banco aceita exatamente a faixa de MIN_TOKENS a MAX_TOKENS que o formulário e a rota usam", async () => {
+    const write = (n: number) => asSystem((tx) => tx`update generation_profiles set max_tokens = ${n} where id = 'quick'`);
+
+    await write(MIN_TOKENS);
+    await write(MAX_TOKENS);
+    // 23514 é a violação de "check" do PostgreSQL
+    await expect(write(MIN_TOKENS - 1)).rejects.toMatchObject({ code: "23514" });
+    await expect(write(MAX_TOKENS + 1)).rejects.toMatchObject({ code: "23514" });
   });
 });
 

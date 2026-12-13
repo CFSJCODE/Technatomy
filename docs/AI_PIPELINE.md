@@ -33,7 +33,9 @@ são neutralizadas antes do envio.
    - `worker`: processo dedicado (`npm run worker`), sem limite de tempo. Padrão fora do Vercel.
    - `inline`: dentro da função que recebeu o pedido, depois que a resposta foi enviada. Padrão no Vercel.
 3. **Pipeline** (`pipeline.ts`). Cada etapa fica registrada em `generation_steps` e aparece no Studio:
-   1. `context`: carrega o perfil, o preço do modelo, os prompts ativos e, ao refinar, a cena atual.
+   1. `context`: carrega o perfil, o preço do modelo, os prompts ativos e, ao refinar, a cena atual. Se o perfil
+      foi desabilitado ou removido depois do pedido, a geração falha aqui, antes de qualquer chamada ao modelo,
+      e a mensagem diz o nome do perfil.
    2. `generate`: uma chamada ao modelo com o schema TSF-G.
    3. `validate`: compila e valida (estrutura e consistência técnica).
    4. `repair_N` e `validate_N+1`: se houver erros, reenvia a resposta com a lista de problemas. O número de
@@ -44,7 +46,7 @@ O mapeamento dessas etapas para as 18 da diretiva está no cabeçalho de `pipeli
 
 ## A chamada ao modelo
 
-`generator.ts` usa o SDK oficial em streaming. O modelo, o esforço e o teto de tokens vêm do **perfil de
+`generator.ts` usa o SDK oficial em streaming. O modelo, o esforço e o limite de tokens de saída vêm do **perfil de
 geração** escolhido no pedido (tabela `generation_profiles`, editável no Control Center, aba "Perfis de
 geração"; cada alteração entra na trilha de auditoria com o valor anterior e o novo). A chamada usa pensamento
 adaptativo, saída estruturada com o schema TSF-G, cache de prompt no texto de sistema e, nos modelos que
@@ -55,7 +57,7 @@ O código lê `stop_reason` antes de interpretar o texto:
 | `stop_reason` | Resultado |
 |---|---|
 | `end_turn` | O texto é validado contra o schema TSF-G. Fora do formato, a geração falha e diz qual campo. |
-| `max_tokens` | Falha explicada: a cena não coube no teto de tokens do perfil. |
+| `max_tokens` | Falha explicada: a cena não coube no limite de tokens do perfil. |
 | `refusal` | Falha explicada, com a categoria informada pela API. |
 
 Os prompts ficam no banco (`prompt_templates` e `prompt_versions`), com versão ativa. O pipeline acrescenta
@@ -96,9 +98,10 @@ estimativa**, calculada com os preços da tabela `ai_models`:
 - entrada e criação de cache contam ao preço de entrada; leitura de cache conta a 10% desse preço. Os
   preços reais de cache variam por modelo;
 - numa chamada interrompida só a entrada é conhecida. A saída já gerada também é cobrada e não entra;
-- quando há fallback, só a tentativa que respondeu é contada.
+- quando há fallback, só a tentativa que respondeu é contada, e pelo preço do modelo do perfil. A Anthropic
+  cobra cada tentativa pelo preço do modelo que a fez.
 
-O orçamento mensal e o painel do Admin usam essa estimativa. A fatura da Anthropic é a referência.
+O orçamento mensal e o Control Center usam essa estimativa. A fatura da Anthropic é a referência.
 
 ## O que ainda não foi verificado com a API real
 

@@ -204,6 +204,36 @@ describe("executor inline (serverless)", () => {
     expect(j.error).toContain("cyber");
   });
 
+  it("perfil desabilitado depois do pedido: a falha diz o nome do perfil, nunca o identificador interno, e o provedor não é chamado", async () => {
+    const projectId = await newProject();
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "algo", mode: "create", profile: "quick" });
+    await asSystem((tx) => tx`update generation_profiles set enabled = false where id = 'quick'`);
+    const gen = new ScriptedGenerator([{ output: good() }]);
+    try {
+      await drainOne(async () => gen);
+    } finally {
+      await asSystem((tx) => tx`update generation_profiles set enabled = true where id = 'quick'`);
+    }
+    const j = await status(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toBe('O perfil de geração "Rápido" foi desabilitado antes de esta geração começar. Escolha outro perfil e gere de novo.');
+    expect(gen.calls).toHaveLength(0);
+  });
+
+  it("perfil que deixou de existir depois do pedido: a falha não mostra o identificador interno", async () => {
+    const projectId = await newProject();
+    await asSystem((tx) => tx`insert into generation_profiles (id, name, description, model, effort, max_tokens)
+      values ('temporario', 'Temporário', '', 'claude-sonnet-5-5', 'low', 16000)`);
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "algo", mode: "create", profile: "temporario" });
+    await asSystem((tx) => tx`delete from generation_profiles where id = 'temporario'`);
+    const gen = new ScriptedGenerator([{ output: good() }]);
+    await drainOne(async () => gen);
+    const j = await status(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toBe("O perfil escolhido para esta geração não existe mais. Escolha outro perfil e gere de novo.");
+    expect(gen.calls).toHaveLength(0);
+  });
+
   it("sem tempo para uma chamada, falha sem chamar (e sem cobrar) o provedor", async () => {
     const projectId = await newProject();
     const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "algo", mode: "create" });

@@ -88,7 +88,7 @@ Variáveis de ambiente (os valores nunca vão para o repositório):
 | Comando | O que roda |
 |---|---|
 | `npm test` | Testes de unidade, sem dependência externa |
-| `npm run test:integration` | Testes de integração contra um PostgreSQL real (RLS, autenticação, projetos, fila e pipeline) |
+| `npm run test:integration` | Testes de integração contra um PostgreSQL real (RLS, autenticação, projetos, fila, pipeline e edição de perfis de geração, regra e rota) |
 | `npm run typecheck` | Tipos estritos |
 | `npm run build` | Build de produção |
 
@@ -116,7 +116,7 @@ A aplicação foi feita para rodar no Vercel com um PostgreSQL gerenciado (o pro
 | `src/scene` | Technatomy Scene Format (TSF): schema, validador, cinemática e cenas de demonstração |
 | `src/ai` | Prompts, formato de geração (TSF-G) e compilação para TSF |
 | `src/server` | Banco e RLS, autenticação, cofre, fila, pipeline de geração, auditoria e saúde do ambiente |
-| `src/lib` | Utilitários sem dependência do servidor: catálogo de peças, contraste de cores e redirecionamento seguro |
+| `src/lib` | Utilitários sem dependência do servidor: catálogo de peças, contraste de cores, redirecionamento seguro e a lógica do formulário de perfis de geração |
 | `src/worker` | Processo que executa as gerações fora do Vercel |
 | `db` | Migrações SQL |
 | `scripts` | Migração, dados de referência, criação de administrador pelo terminal e tabela de contraste |

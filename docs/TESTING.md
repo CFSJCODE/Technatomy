@@ -4,11 +4,22 @@ Três camadas, da mais barata para a mais próxima do uso real. **Nenhuma delas 
 
 | Camada | Comando | Depende de | O que cobre |
 |---|---|---|---|
-| Unidade | `npm test` | Nada externo | Formato de cena (TSF), formato de geração (TSF-G) e compilação, validador, catálogo, cofre e redação de segredos, redirecionamento seguro, montagem da chamada ao modelo, contraste WCAG dos tokens de tema (ver `docs/design/DESIGN_TOKENS.md`), lógica do formulário de perfis de geração (o que é enviado, teto do limite de tokens, custo por chamada) |
-| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim, edição de perfis de geração (validação, permissão e auditoria) |
+| Unidade | `npm test` | Nada externo | Formato de cena (TSF), formato de geração (TSF-G) e compilação, validador, catálogo, cofre e redação de segredos, redirecionamento seguro, montagem da chamada ao modelo, contraste WCAG dos tokens de tema (ver `docs/design/DESIGN_TOKENS.md`), lógica do formulário de perfis de geração (o que é enviado, o maior limite de tokens que o campo aceita, quanto custam tantos tokens de saída pelo preço cadastrado, o que impede a geração quando falta perfil cadastrado ou habilitado, lista de modelos e o estado do cartão: envio em andamento, resposta que chega atrasada e valores gravados que mudaram por outro caminho enquanto a pessoa editava) |
+| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim, edição de perfis de geração: a regra (validação, pedido que repete valores gravados, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração, faixa do limite conferida na coluna do banco) e a rota `PATCH /api/admin/profiles` (sessão, papel, origem da requisição, formato do corpo) |
 | Tipos e build | `npm run typecheck` e `npm run build` | Nada externo | Tipos estritos e build de produção |
 
 `npm run test:e2e` está configurado, mas ainda não há cenários de navegador no repositório (`tests/e2e` está vazio).
+
+## Testes de rota
+
+`tests/integration/profiles-route.test.ts` chama o handler exportado pela rota com uma `NextRequest` de verdade
+e com sessões criadas no banco pelo mesmo login que a tela usa. A única peça substituída é `next/headers`, que
+só existe dentro do servidor do Next: o teste entrega o cookie da sessão no lugar dela. O resto é o código de
+produção: checagem de origem, permissão, leitura e validação do corpo, regra e auditoria.
+
+O que esses testes **não provam**: o roteamento do Next (que o arquivo responde em `/api/admin/profiles`), os
+cabeçalhos que um navegador de verdade envia e o comportamento atrás do proxy da hospedagem. Por enquanto só
+essa rota tem testes desse tipo.
 
 ## Banco dos testes de integração
 
@@ -26,7 +37,7 @@ Os testes de integração não usam mock de banco. Se o PostgreSQL não estiver 
 `tests/support/fake-anthropic.ts` é um servidor HTTP local que responde no formato de streaming da API de
 mensagens. Os testes usam o **SDK de verdade** apontado para ele, então exercitam:
 
-- a requisição que sai (modelo, esforço, teto de tokens, formato de saída, cabeçalhos);
+- a requisição que sai (modelo, esforço, limite de tokens, formato de saída, cabeçalhos);
 - o acúmulo do stream e a leitura de `stop_reason` e de `usage`;
 - as falhas: resposta cortada por `max_tokens`, recusa, resposta fora do formato, erros 400, 401 e 529,
   erro no meio do stream e resposta que não termina no prazo.
@@ -51,12 +62,13 @@ variável de ambiente `ANTHROPIC_BASE_URL`. Só um teste passa outro endereço, 
 
 Cada geração consome créditos da conta dona da chave cadastrada.
 
-1. Em Admin → Chave de IA, cadastre a chave e use o teste de credencial. Ele faz uma chamada mínima e pode
-   gerar cobrança.
+1. No Control Center, na aba "Chave de IA", cadastre a chave e use o teste de credencial. Ele faz uma chamada
+   mínima e pode gerar cobrança.
 2. No Studio, abra um projeto, vá à aba Assistente, escreva um pedido simples e escolha o perfil mais leve.
 3. Acompanhe as etapas na própria aba. Em caso de falha, a mensagem diz a causa (tempo, formato, recusa,
    limite de tokens, cobrança, chave).
-4. Em Admin, confira o uso registrado: tokens e custo estimado da chamada.
+4. No Control Center, na aba "Visão geral", confira o uso registrado: o custo estimado e os tokens do mês
+   passam a incluir a chamada.
 
 ## Ao escrever um teste de proteção
 

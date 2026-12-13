@@ -9,6 +9,7 @@ import { listProfilesForAdmin } from "@/server/ai/profiles";
 import { callTimeLimitSeconds } from "@/server/ai/runner";
 import { can } from "@/server/auth/rbac";
 import { runHealthChecks } from "@/server/health";
+import { generationBlocker } from "@/lib/profile-form";
 import { CredentialsPanel } from "./credentials-panel";
 import { ProfileEditor } from "./profiles-panel";
 
@@ -159,28 +160,36 @@ async function ProfilesTab({ ctx }: { ctx: Ctx }) {
     ...(await listProfilesForAdmin(tx)), defaultProfile: (await getAiSettings(tx)).defaultProfile,
   }));
   const limit = callTimeLimitSeconds();
+  const blocker = generationBlocker(profiles);
   return (
     <div>
       <div className="max-w-3xl">
         <h2 className="text-lg font-semibold">Perfis de geração</h2>
         <p className="mt-1 text-sm text-[var(--tn-text-muted)]">
-          Cada perfil define o modelo, o esforço de raciocínio e o limite de tokens de saída de uma geração. No Studio, quem gera escolhe entre os perfis habilitados, e o perfil padrão já vem selecionado. Esforço maior consome mais tokens e leva mais tempo. Uma geração que passa do limite de tokens do perfil falha depois de já ter consumido créditos.
+          Cada perfil define o modelo, o esforço de raciocínio e o limite de tokens de saída de cada chamada ao modelo; uma geração pode fazer mais de uma chamada. No Studio, quem gera escolhe entre os perfis habilitados, e o perfil padrão, quando habilitado, já vem selecionado. Esforço maior consome mais tokens e leva mais tempo. Quando uma chamada atinge o limite de tokens, a geração falha depois de já ter consumido créditos.
           {limit !== null && ` Neste ambiente uma geração tem ${limitText(limit)} para terminar. Se passar disso ela é interrompida, e o que já foi processado também consome créditos.`}
         </p>
-        {!profiles.some((p) => p.enabled) && (
-          <div className="mt-4 flex gap-3 rounded-lg border border-[var(--tn-border)] bg-[var(--tn-surface-1)] p-4">
-            <CircleAlert size={18} className="mt-0.5 shrink-0 text-[var(--tn-warning)]" aria-hidden />
-            <div>
-              <p className="font-medium">Geração indisponível</p>
-              <p className="text-sm text-[var(--tn-text-muted)]">Nenhum perfil de geração está habilitado, por isso não é possível gerar agora. Habilite pelo menos um perfil abaixo.</p>
+        {/* A região existe sempre: um leitor de tela só anuncia o aviso que surge depois de um salvamento se ela já estava na página. */}
+        <div role="status">
+          {blocker !== "none" && (
+            <div className="mt-4 flex gap-3 rounded-lg border border-[var(--tn-border)] bg-[var(--tn-surface-1)] p-4">
+              <CircleAlert size={18} className="mt-0.5 shrink-0 text-[var(--tn-warning)]" aria-hidden />
+              <div>
+                <p className="font-medium">Geração indisponível</p>
+                <p className="text-sm text-[var(--tn-text-muted)]">
+                  {blocker === "no-profiles"
+                    ? "Nenhum perfil de geração está cadastrado, por isso não é possível gerar agora. Os perfis iniciais são criados pela carga de dados de referência (comando npm run db:seed)."
+                    : "Nenhum perfil de geração está habilitado, por isso não é possível gerar agora. Habilite pelo menos um perfil abaixo."}
+                </p>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
       <ul className="mt-8 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {profiles.map((p) => (
           <li key={p.id} className="rounded-lg border border-[var(--tn-border)] bg-[var(--tn-surface-1)] p-5">
-            <ProfileEditor profile={p} models={models} isDefault={p.id === defaultProfile} />
+            <ProfileEditor profile={p} models={models} isDefault={p.id === defaultProfile} othersEnabled={profiles.some((q) => q.id !== p.id && q.enabled)} />
           </li>
         ))}
       </ul>

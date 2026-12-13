@@ -52,6 +52,8 @@ export class TechnatomyViewer {
   private camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   private controls: OrbitControls;
   private root = new THREE.Group();
+  private key = new THREE.DirectionalLight("#fff6ea", 2.4);
+  private floor: THREE.Group | null = null;
   private parts = new Map<string, Part>();
   private data: TechnatomyScene | null = null;
   private stages = 1;
@@ -108,7 +110,9 @@ export class TechnatomyViewer {
     this.renderer.localClippingEnabled = true;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 
     this.scene.background = new THREE.Color("#0a0e14");
@@ -123,19 +127,23 @@ export class TechnatomyViewer {
     this.controls.addEventListener("start", this.onOrbitStart);
     this.controls.addEventListener("end", this.onOrbitEnd);
 
-    // iluminação de estúdio neutra (não compete com cores que carregam significado)
-    this.scene.add(new THREE.HemisphereLight("#dfe9f3", "#1a2230", 1.1));
-    const key = new THREE.DirectionalLight("#ffffff", 2.2);
-    key.position.set(1, -1.5, 2);
-    this.scene.add(key);
-    const rim = new THREE.DirectionalLight("#9fd8ff", 0.8);
+    // iluminação de estúdio: luz principal quente e com sombra suave, contraluz fria, e o ambiente faz o resto
+    this.scene.add(new THREE.HemisphereLight("#dfe9f3", "#1a2230", 0.45));
+    this.key.position.set(1, -1.5, 2);
+    this.key.castShadow = true;
+    this.key.shadow.mapSize.set(2048, 2048);
+    this.key.shadow.bias = -0.0003;
+    this.key.shadow.normalBias = 0.02;
+    this.key.shadow.radius = 4;
+    this.scene.add(this.key, this.key.target);
+    const rim = new THREE.DirectionalLight("#9fd8ff", 0.9);
     rim.position.set(-2, 1.5, 1);
     this.scene.add(rim);
     this.scene.add(this.root);
     // mapa de ambiente neutro: metais PBR precisam de algo para refletir
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.95;
+    this.scene.environmentIntensity = 1.1;
     pmrem.dispose();
 
     canvas.addEventListener("pointermove", this.onPointerMove);
@@ -180,6 +188,8 @@ export class TechnatomyViewer {
           mesh = new THREE.Mesh(geo, mat);
         }
         mesh.userData.componentId = c.id;
+        mesh.castShadow = mat.opacity >= 1; // vidro, fluido e brilho de energia não projetam sombra
+        mesh.receiveShadow = true;
         const edges = new THREE.LineSegments(
           new THREE.EdgesGeometry(geo, 28),
           new THREE.LineBasicMaterial({ color: ACCENT, transparent: true, opacity: 0.85 }),
@@ -213,6 +223,7 @@ export class TechnatomyViewer {
     fb.getBoundingSphere(this.frame);
     this.center.copy(this.frame.center);
     this.buildGrid(fb);
+    this.buildStage(fb);
     this.applyMode();
     this.applySection();
     this.setView("iso", true);
@@ -240,6 +251,60 @@ export class TechnatomyViewer {
     g.visible = this.gridOn;
     this.grid = g;
     this.scene.add(g);
+  }
+  /** a luz principal passa a cobrir exatamente a montagem, e o chão recebe a sombra dela (apoio visual, sem desenhar piso) */
+  private buildStage(box: THREE.Box3) {
+    const r = this.frame.radius;
+    const c = this.frame.center;
+    this.key.target.position.copy(c);
+    this.key.position.copy(c).add(new THREE.Vector3(1, -1.5, 2).normalize().multiplyScalar(r * 4));
+    const cam = this.key.shadow.camera;
+    cam.left = cam.bottom = -r * 1.6;
+    cam.right = cam.top = r * 1.6;
+    cam.near = r * 0.5;
+    cam.far = r * 9;
+    cam.updateProjectionMatrix();
+    this.key.target.updateMatrixWorld();
+    if (this.floor) {
+      this.scene.remove(this.floor);
+      this.floor.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        mesh.geometry.dispose();
+        const mat = mesh.material as THREE.MeshBasicMaterial;
+        mat.map?.dispose();
+        mat.dispose();
+      });
+    }
+    const stage = new THREE.Group();
+    // poça de luz: um degradê radial mais claro que o fundo, para a sombra aparecer sobre algo
+    const pool = document.createElement("canvas");
+    pool.width = pool.height = 256;
+    const ctx = pool.getContext("2d");
+    if (ctx) {
+      const g = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+      g.addColorStop(0, "rgba(120,150,185,0.50)");
+      g.addColorStop(0.45, "rgba(90,115,150,0.26)");
+      g.addColorStop(1, "rgba(60,80,110,0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 256, 256);
+    }
+    const tex = new THREE.CanvasTexture(pool);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const lit = new THREE.Mesh(
+      new THREE.PlaneGeometry(r * 7, r * 7),
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false }),
+    );
+    lit.position.set(c.x, c.y, box.min.z - r * 0.025);
+    lit.renderOrder = -2;
+    const shade = new THREE.Mesh(new THREE.PlaneGeometry(r * 8, r * 8), new THREE.ShadowMaterial({ color: "#000000", opacity: 0.55 }));
+    shade.position.set(c.x, c.y, box.min.z - r * 0.02);
+    shade.receiveShadow = true;
+    shade.renderOrder = -1;
+    stage.add(lit, shade);
+    stage.visible = this.mode !== "wireframe";
+    this.floor = stage;
+    this.scene.add(stage);
   }
   setGrid(on: boolean) {
     this.gridOn = on;
@@ -637,6 +702,7 @@ export class TechnatomyViewer {
       }
     }
     if (this.grid) this.grid.visible = this.gridOn && this.mode !== "wireframe";
+    if (this.floor) this.floor.visible = this.mode !== "wireframe";
     const key = [...this.ghosted].sort().join("|");
     if (key !== this.ghostKey) {
       this.ghostKey = key;

@@ -216,7 +216,9 @@ describe("executor inline (serverless)", () => {
     }
     const j = await status(jobId);
     expect(j.status).toBe("failed");
-    expect(j.error).toBe('O perfil de geração "Rápido" foi desabilitado antes de esta geração começar. Escolha outro perfil e gere de novo.');
+    // A mensagem diz como o perfil está, sem dizer desde quando: a mesma geração pode ser executada mais de uma vez,
+    // e o perfil pode ter sido desabilitado entre uma execução e outra.
+    expect(j.error).toBe('O perfil de geração "Rápido" está desabilitado. Escolha outro perfil e gere de novo.');
     expect(gen.calls).toHaveLength(0);
   });
 

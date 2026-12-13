@@ -33,9 +33,10 @@ são neutralizadas antes do envio.
    - `worker`: processo dedicado (`npm run worker`), sem limite de tempo. Padrão fora do Vercel.
    - `inline`: dentro da função que recebeu o pedido, depois que a resposta foi enviada. Padrão no Vercel.
 3. **Pipeline** (`pipeline.ts`). Cada etapa fica registrada em `generation_steps` e aparece no Studio:
-   1. `context`: carrega o perfil, o preço do modelo, os prompts ativos e, ao refinar, a cena atual. Se o perfil
-      foi desabilitado ou removido depois do pedido, a geração falha aqui, antes de qualquer chamada ao modelo,
-      e a mensagem diz o nome do perfil.
+   1. `context`: carrega o perfil, o preço do modelo, os prompts ativos e, ao refinar, a cena atual. Se a esta
+      altura o perfil está desabilitado ou não existe mais (ele pode ter mudado depois do pedido), a execução
+      falha aqui, sem chamar o modelo. A mensagem diz o nome do perfil desabilitado; de um perfil removido não
+      sobra nome, e ela diz só que ele não existe mais. Nos dois casos o identificador interno não aparece.
    2. `generate`: uma chamada ao modelo com o schema TSF-G.
    3. `validate`: compila e valida (estrutura e consistência técnica).
    4. `repair_N` e `validate_N+1`: se houver erros, reenvia a resposta com a lista de problemas. O número de

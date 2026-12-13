@@ -24,3 +24,37 @@ export function parseClientIp(forwardedFor: string | null | undefined): string |
 export function isJsonContentType(contentType: string | null | undefined): boolean {
   return contentType?.split(";")[0]?.trim().toLowerCase() === "application/json";
 }
+
+const NUL = "\u0000";
+
+/** Um passo do caminho até um valor: o nome do campo (ou a posição na lista) e o passo de cima. */
+interface Step { key: string; up: Step | null }
+
+/**
+ * Onde está o primeiro caractere nulo (U+0000) de um valor lido de JSON: o caminho até ele, no formato que a
+ * validação usa ("a.b.1"; "" é o próprio valor), ou null quando não há nenhum. Olha os textos e os nomes dos campos.
+ * O PostgreSQL não guarda esse caractere em text nem em jsonb: um valor com ele derrubaria a gravação lá adiante.
+ * A busca usa uma pilha própria, sem recursão, porque a profundidade do valor vem de quem pediu.
+ */
+export function findNulPath(root: unknown): string | null {
+  const pending: { value: unknown; at: Step | null }[] = [{ value: root, at: null }];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const { value, at } = next;
+    if (at?.key.includes(NUL) || (typeof value === "string" && value.includes(NUL))) return pathOf(at);
+    if (value === null || typeof value !== "object") continue;
+    // empilhados de trás para a frente, para saírem na ordem de leitura
+    const keys = Array.isArray(value) ? Array.from(value.keys(), String) : Object.keys(value);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const key = keys[i]!;
+      pending.push({ value: (value as Record<string, unknown>)[key], at: { key, up: at } });
+    }
+  }
+  return null;
+}
+
+/** O caminho escrito por extenso. O caractere nulo de um nome de campo aparece como as seis letras de "\u0000". */
+function pathOf(last: Step | null): string {
+  const keys: string[] = [];
+  for (let step = last; step; step = step.up) keys.push(step.key.replaceAll(NUL, "\\u0000"));
+  return keys.reverse().join(".");
+}

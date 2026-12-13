@@ -4,8 +4,8 @@ Três camadas, da mais barata para a mais próxima do uso real. **Nenhuma delas 
 
 | Camada | Comando | Depende de | O que cobre |
 |---|---|---|---|
-| Unidade | `npm test` | Nada externo | Formato de cena (TSF), formato de geração (TSF-G) e compilação, validador, catálogo, cofre e redação de segredos, redirecionamento seguro, leitura dos cabeçalhos do pedido (o endereço de quem pediu só é aceito quando é um IP puro; o corpo só conta como JSON pelo tipo declarado em si), montagem da chamada ao modelo, contraste WCAG dos tokens de tema (ver `docs/design/DESIGN_TOKENS.md`), lógica do formulário de perfis de geração (o que é enviado, o maior limite de tokens que o campo aceita, quanto custam tantos tokens de saída pelo preço cadastrado, o que impede a geração quando falta perfil cadastrado ou habilitado, lista de modelos e o estado do cartão: envio em andamento, resposta que chega atrasada e valores gravados que mudaram por outro caminho enquanto a pessoa editava), e a regra de que todo formulário com campo de senha declara `method="post"`, para nunca ser enviado pelo endereço da página |
-| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim, edição de perfis de geração: a regra (validação, pedido que repete valores gravados, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração, faixa do limite conferida na coluna do banco) e a rota `PATCH /api/admin/profiles` (sessão, papel, origem da requisição, formato do corpo), e configurações de IA: a regra (só o que mudou é gravado e o resto fica como estava, pedido que repete valores gravados, pedido sem nenhuma configuração, perfil padrão conferido só quando muda, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração) e a rota `PATCH /api/admin/settings` (sessão, papel, origem da requisição, formato do corpo, faixa de cada configuração e as regras do idioma, que entra no texto enviado ao modelo) |
+| Unidade | `npm test` | Nada externo | Formato de cena (TSF), formato de geração (TSF-G) e compilação, validador, catálogo, cofre e redação de segredos, redirecionamento seguro, leitura dos cabeçalhos do pedido (o endereço de quem pediu só é aceito quando é um IP puro; o corpo só conta como JSON pelo tipo declarado em si), busca do caractere nulo (U+0000) num valor lido de JSON, que diz em qual campo ele está, montagem da chamada ao modelo, contraste WCAG dos tokens de tema (ver `docs/design/DESIGN_TOKENS.md`), lógica do formulário de perfis de geração (o que é enviado, o maior limite de tokens que o campo aceita, quanto custam tantos tokens de saída pelo preço cadastrado, o que impede a geração quando falta perfil cadastrado ou habilitado, lista de modelos e o estado do cartão: envio em andamento, resposta que chega atrasada e valores gravados que mudaram por outro caminho enquanto a pessoa editava), e a regra de que todo formulário com campo de senha declara `method="post"`, para nunca ser enviado pelo endereço da página |
+| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim, edição de perfis de geração: a regra (validação, pedido que repete valores gravados, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração, faixa do limite conferida na coluna do banco) e a rota `PATCH /api/admin/profiles` (sessão, papel, origem da requisição, formato do corpo), e configurações de IA: a regra (só o que mudou é gravado e o resto fica como estava, pedido que repete valores gravados, pedido sem nenhuma configuração, perfil padrão conferido só quando muda, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração) e a rota `PATCH /api/admin/settings` (sessão, papel, origem da requisição, formato do corpo, faixa de cada configuração e as regras do idioma, que entra no texto enviado ao modelo), e o envoltório comum a todas as rotas (`apiRoute`): o endereço de quem pediu que vai para a auditoria, o tipo declarado do corpo, o caractere nulo no corpo e no endereço do pedido, o cabeçalho `Cache-Control: no-store` em toda resposta e as duas origens aceitas num pedido que altera |
 | Tipos e build | `npm run typecheck` e `npm run build` | Nada externo | Tipos estritos e build de produção |
 
 `npm run test:e2e` está configurado, mas ainda não há cenários de navegador no repositório (`tests/e2e` está vazio).
@@ -18,9 +18,26 @@ tela usa. A única peça substituída é `next/headers`, que só existe dentro d
 o cookie da sessão no lugar dela. O resto é o código de produção: checagem de origem, permissão, leitura e
 validação do corpo, regra e auditoria.
 
+`tests/integration/api-route.test.ts` testa do mesmo jeito o que é igual para todas as rotas, porque fica no
+envoltório `apiRoute` (`src/server/http.ts`), e não em cada uma:
+
+- o endereço de quem pediu (`X-Forwarded-For`) só vai para a auditoria quando é um IP puro; qualquer outro
+  texto é descartado, e o pedido segue;
+- o corpo só é lido como JSON quando o tipo declarado é JSON em si, e não quando o texto aparece num parâmetro;
+- o caractere nulo (U+0000), que o PostgreSQL não guarda em texto, vira resposta 400 com o nome do campo, tanto
+  no corpo quanto no endereço do pedido (caminho e consulta), em vez de derrubar a consulta no banco;
+- toda resposta sai com `Cache-Control: no-store`, inclusive as de erro, a não ser que a rota defina o seu;
+- um pedido que altera e declara a origem só é aceito de duas: a configurada e a do próprio endereço do pedido.
+
+Esse arquivo usa as rotas de perfis, de configurações e de auditoria, e rotas mínimas escritas no próprio
+teste para o que nenhuma rota de verdade produz hoje (um erro interno, uma resposta com cabeçalho próprio, um
+redirecionamento, um parâmetro de caminho).
+
 O que esses testes **não provam**: o roteamento do Next (que cada arquivo responde em `/api/admin/profiles` e
-em `/api/admin/settings`), os cabeçalhos que um navegador de verdade envia e o comportamento atrás do proxy da
-hospedagem. Por enquanto só essas duas rotas têm testes desse tipo.
+em `/api/admin/settings`, e se o roteador chega a entregar a uma rota um parâmetro de caminho com o caractere
+nulo), os cabeçalhos que um navegador de verdade envia e o comportamento atrás do proxy da hospedagem. Por
+enquanto só as rotas de perfis e de configurações têm testes próprios desse tipo; as demais são cobertas
+apenas no que o envoltório faz por todas.
 
 ## Banco dos testes de integração
 

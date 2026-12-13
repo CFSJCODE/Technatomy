@@ -10,7 +10,10 @@ const g = globalThis as unknown as { __technatomySql?: postgres.Sql };
 
 /** Pool único por processo (o HMR do Next reavalia módulos; o globalThis evita vazar conexões). */
 export function db(): postgres.Sql {
-  g.__technatomySql ??= postgres(serverEnv.databaseUrl, { max: 10, idle_timeout: 30, onnotice: () => {} });
+  const url = serverEnv.databaseUrl;
+  // Pooler em modo transação (Supavisor :6543) não suporta prepared statements nomeados.
+  const transactionPooler = /:6543\//.test(url);
+  g.__technatomySql ??= postgres(url, { max: 10, idle_timeout: 30, prepare: !transactionPooler, onnotice: () => {} });
   return g.__technatomySql;
 }
 

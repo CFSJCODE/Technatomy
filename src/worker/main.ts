@@ -7,6 +7,8 @@
 import { hostname } from "node:os";
 import { loadEnv } from "../../scripts/env";
 loadEnv();
+// LISTEN/NOTIFY precisa de conexão de sessão (no Supabase: pooler 5432 ou conexão direta, não o 6543).
+if (process.env.WORKER_DATABASE_URL) process.env.DATABASE_URL = process.env.WORKER_DATABASE_URL;
 
 const { db, asSystem, closeDb } = await import("../server/db");
 const { claimNextJob, recoverStaleJobs } = await import("../server/ai/jobs");

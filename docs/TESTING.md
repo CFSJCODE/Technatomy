@@ -5,21 +5,22 @@ Três camadas, da mais barata para a mais próxima do uso real. **Nenhuma delas 
 | Camada | Comando | Depende de | O que cobre |
 |---|---|---|---|
 | Unidade | `npm test` | Nada externo | Formato de cena (TSF), formato de geração (TSF-G) e compilação, validador, catálogo, cofre e redação de segredos, redirecionamento seguro, montagem da chamada ao modelo, contraste WCAG dos tokens de tema (ver `docs/design/DESIGN_TOKENS.md`), lógica do formulário de perfis de geração (o que é enviado, o maior limite de tokens que o campo aceita, quanto custam tantos tokens de saída pelo preço cadastrado, o que impede a geração quando falta perfil cadastrado ou habilitado, lista de modelos e o estado do cartão: envio em andamento, resposta que chega atrasada e valores gravados que mudaram por outro caminho enquanto a pessoa editava), e a regra de que todo formulário com campo de senha declara `method="post"`, para nunca ser enviado pelo endereço da página |
-| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim, edição de perfis de geração: a regra (validação, pedido que repete valores gravados, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração, faixa do limite conferida na coluna do banco) e a rota `PATCH /api/admin/profiles` (sessão, papel, origem da requisição, formato do corpo) |
+| Integração | `npm run test:integration` | PostgreSQL real | RLS, autenticação e sessões, projetos, fila e pipeline de geração do começo ao fim, edição de perfis de geração: a regra (validação, pedido que repete valores gravados, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração, faixa do limite conferida na coluna do banco) e a rota `PATCH /api/admin/profiles` (sessão, papel, origem da requisição, formato do corpo), e configurações de IA: a regra (só o que mudou é gravado e o resto fica como estava, pedido que repete valores gravados, pedido sem nenhuma configuração, perfil padrão conferido só quando muda, duas gravações ao mesmo tempo, auditoria na mesma transação da alteração) e a rota `PATCH /api/admin/settings` (sessão, papel, origem da requisição, formato do corpo, faixa de cada configuração e as regras do idioma, que entra no texto enviado ao modelo) |
 | Tipos e build | `npm run typecheck` e `npm run build` | Nada externo | Tipos estritos e build de produção |
 
 `npm run test:e2e` está configurado, mas ainda não há cenários de navegador no repositório (`tests/e2e` está vazio).
 
 ## Testes de rota
 
-`tests/integration/profiles-route.test.ts` chama o handler exportado pela rota com uma `NextRequest` de verdade
-e com sessões criadas no banco pelo mesmo login que a tela usa. A única peça substituída é `next/headers`, que
-só existe dentro do servidor do Next: o teste entrega o cookie da sessão no lugar dela. O resto é o código de
-produção: checagem de origem, permissão, leitura e validação do corpo, regra e auditoria.
+`tests/integration/profiles-route.test.ts` e `tests/integration/settings-route.test.ts` chamam o handler
+exportado por cada rota com uma `NextRequest` de verdade e com sessões criadas no banco pelo mesmo login que a
+tela usa. A única peça substituída é `next/headers`, que só existe dentro do servidor do Next: o teste entrega
+o cookie da sessão no lugar dela. O resto é o código de produção: checagem de origem, permissão, leitura e
+validação do corpo, regra e auditoria.
 
-O que esses testes **não provam**: o roteamento do Next (que o arquivo responde em `/api/admin/profiles`), os
-cabeçalhos que um navegador de verdade envia e o comportamento atrás do proxy da hospedagem. Por enquanto só
-essa rota tem testes desse tipo.
+O que esses testes **não provam**: o roteamento do Next (que cada arquivo responde em `/api/admin/profiles` e
+em `/api/admin/settings`), os cabeçalhos que um navegador de verdade envia e o comportamento atrás do proxy da
+hospedagem. Por enquanto só essas duas rotas têm testes desse tipo.
 
 ## Banco dos testes de integração
 
@@ -31,6 +32,10 @@ Os testes de integração não usam mock de banco. Se o PostgreSQL não estiver 
 - O papel usado na conexão **não pode ser superusuário nem ter `BYPASSRLS`**. O PostgreSQL ignora a RLS para
   esses papéis, e os testes passariam sem provar o isolamento entre usuários.
 - Os arquivos rodam um de cada vez (`fileParallelism: false`), porque compartilham o banco.
+- Uma única função do servidor é trocada, em um único teste: em `tests/integration/settings.test.ts`, a
+  auditoria falha uma vez de propósito, antes de enviar qualquer comando ao banco, para provar que a alteração
+  não fica gravada nesse caso. A falha de um comando o próprio driver devolve ao fim da transação, então só
+  esse outro tipo de falha precisava da troca. Todos os outros testes usam a auditoria de verdade.
 
 ## A API da Anthropic nos testes
 

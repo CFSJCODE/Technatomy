@@ -90,7 +90,7 @@ Variáveis de ambiente (os valores nunca vão para o repositório):
 | Comando | O que roda |
 |---|---|
 | `npm test` | Testes de unidade, sem dependência externa |
-| `npm run test:integration` | Testes de integração contra um PostgreSQL real (RLS, autenticação, projetos, fila, pipeline e edição de perfis de geração, regra e rota) |
+| `npm run test:integration` | Testes de integração contra um PostgreSQL real (RLS, autenticação, projetos, fila, pipeline, edição de perfis de geração e configurações de IA, regra e rota nos dois casos) |
 | `npm run typecheck` | Tipos estritos |
 | `npm run build` | Build de produção |
 

@@ -1,7 +1,6 @@
 import { apiRoute } from "@/server/http";
 import { withContext } from "@/server/db";
-import { AiSettings, getAiSettings } from "@/server/ai/settings";
-import { audit } from "@/server/audit";
+import { AiSettingsPatch, getAiSettings, updateAiSettings } from "@/server/ai/settings";
 
 export const GET = apiRoute({ permission: "admin.access" }, async ({ user }) =>
   withContext({ userId: user!.id, role: user!.role }, async (tx) => ({
@@ -11,11 +10,6 @@ export const GET = apiRoute({ permission: "admin.access" }, async ({ user }) =>
     flags: await tx`select key, enabled, description from feature_flags order by key`,
   })));
 
-export const PATCH = apiRoute({ permission: "admin.settings", body: AiSettings.partial() }, async ({ user, body, ip }) =>
-  withContext({ userId: user!.id, role: user!.role }, async (tx) => {
-    const next = AiSettings.parse({ ...(await getAiSettings(tx)), ...body });
-    await tx`insert into system_settings (key, value, updated_by, updated_at) values ('ai', ${tx.json(next as never)}, ${user!.id}, now())
-      on conflict (key) do update set value = excluded.value, updated_by = excluded.updated_by, updated_at = now()`;
-    await audit(tx, { actorId: user!.id, action: "settings.updated", ip, details: body });
-    return { ai: next };
-  }));
+/** Altera as configurações de IA que o pedido mandar. As regras (o que muda, auditoria) ficam em updateAiSettings. */
+export const PATCH = apiRoute({ permission: "admin.settings", body: AiSettingsPatch }, async ({ user, body, ip }) =>
+  updateAiSettings({ id: user!.id, role: user!.role }, body, ip));

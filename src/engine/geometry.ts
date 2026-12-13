@@ -21,6 +21,57 @@ function orientZ(g: THREE.BufferGeometry, axis: Axis): THREE.BufferGeometry {
   return g;
 }
 
+
+/**
+ * Contorno de um sólido de revolução com as quinas arredondadas. Peças reais não têm aresta viva: o filete pega a luz
+ * e é o que faz a borda parecer usinada. Os pontos colados (a 1% do filete) mantêm a normal da face plana intacta.
+ */
+function filletedProfile(rOuter: number, rInner: number, half: number, topOuter = rOuter): THREE.Vector2[] {
+  const hollow = rInner > 0;
+  const width = Math.min(rOuter - rInner, rOuter);
+  const b = Math.max(0, Math.min(Math.min(rOuter, topOuter) * 0.06, half * 0.35, hollow ? width * 0.3 : Infinity));
+  if (b < 1e-4) {
+    return hollow
+      ? [new THREE.Vector2(rInner, -half), new THREE.Vector2(rOuter, -half), new THREE.Vector2(topOuter, half), new THREE.Vector2(rInner, half), new THREE.Vector2(rInner, -half)]
+      : [new THREE.Vector2(0, -half), new THREE.Vector2(rOuter, -half), new THREE.Vector2(topOuter, half), new THREE.Vector2(0, half)];
+  }
+  const pts: THREE.Vector2[] = [];
+  const e = b * 0.01;
+  const steps = 3;
+  const arc = (cx: number, cy: number, a0: number, a1: number) => {
+    for (let i = 0; i <= steps; i++) {
+      const a = a0 + ((a1 - a0) * i) / steps;
+      pts.push(new THREE.Vector2(cx + b * Math.cos(a), cy + b * Math.sin(a)));
+    }
+  };
+  const start = hollow ? rInner + b : 0;
+  // base: do centro (ou do furo) até a quina externa, sobe pela lateral, volta pelo topo
+  pts.push(new THREE.Vector2(start, -half));
+  pts.push(new THREE.Vector2(rOuter - b - e, -half));
+  arc(rOuter - b, -half + b, -Math.PI / 2, 0);
+  pts.push(new THREE.Vector2(topOuter, half - b - e));
+  arc(topOuter - b, half - b, 0, Math.PI / 2);
+  pts.push(new THREE.Vector2(start + (hollow ? e : 0), half));
+  if (hollow) {
+    arc(rInner + b, half - b, Math.PI / 2, Math.PI);
+    pts.push(new THREE.Vector2(rInner, -half + b + e));
+    arc(rInner + b, -half + b, Math.PI, Math.PI * 1.5);
+  }
+  return pts;
+}
+
+/** o torno enrola o UV em raios na tampa, o que estica a textura em "raios de sol"; nas tampas planas o UV passa a ser planar */
+function planarCaps(geo: THREE.BufferGeometry, radius: number): THREE.BufferGeometry {
+  const pos = geo.getAttribute("position");
+  const nor = geo.getAttribute("normal");
+  const uv = geo.getAttribute("uv");
+  for (let i = 0; i < pos.count; i++) {
+    if (Math.abs(nor.getY(i)) > 0.9) uv.setXY(i, pos.getX(i) / (2 * radius) + 0.5, pos.getZ(i) / (2 * radius) + 0.5);
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
 function gearShape(teeth: number, module: number, bore: number): THREE.Shape {
   const rp = (teeth * module) / 2;
   const ra = rp + module; // adendo
@@ -56,11 +107,16 @@ export function buildGeometry(g: Geometry): THREE.BufferGeometry {
   switch (g.kind) {
     case "box": {
       const [x, y, z] = g.size;
-      const bevel = Math.min(g.bevel ?? 0, Math.min(x, y, z) / 2 - 1e-3);
+      // sem chanfro declarado, uma quina mínima (5% da menor dimensão): aresta perfeitamente viva não existe em peça real
+      const bevel = Math.min(g.bevel ?? Math.min(x, y, z) * 0.05, Math.min(x, y, z) / 2 - 1e-3);
       return bevel > 0.01 ? new RoundedBoxGeometry(x, y, z, 2, bevel) : new THREE.BoxGeometry(x, y, z);
     }
-    case "cylinder":
-      return orientY(new THREE.CylinderGeometry(g.radius, g.radius, g.height, g.segments ?? 48), g.axis);
+    case "cylinder": {
+      const seg = g.segments ?? 48;
+      // poucos segmentos é uma escolha de forma (prisma, porca): sem filete, para não arredondar o que é facetado
+      if (seg < 24) return orientY(new THREE.CylinderGeometry(g.radius, g.radius, g.height, seg), g.axis);
+      return orientY(planarCaps(new THREE.LatheGeometry(filletedProfile(g.radius, 0, g.height / 2), seg), g.radius), g.axis);
+    }
     case "cone":
       return orientY(new THREE.CylinderGeometry(g.radiusTop, g.radiusBottom, g.height, 48), g.axis);
     case "sphere":
@@ -69,16 +125,8 @@ export function buildGeometry(g: Geometry): THREE.BufferGeometry {
       const t = new THREE.TorusGeometry(g.radius, g.tube, 20, 64); // no plano XY → eixo Z
       return g.axis === "z" ? t : g.axis === "x" ? t.rotateY(Math.PI / 2) : t.rotateX(Math.PI / 2);
     }
-    case "tube": {
-      const pts = [
-        new THREE.Vector2(g.innerRadius, -g.height / 2),
-        new THREE.Vector2(g.outerRadius, -g.height / 2),
-        new THREE.Vector2(g.outerRadius, g.height / 2),
-        new THREE.Vector2(g.innerRadius, g.height / 2),
-        new THREE.Vector2(g.innerRadius, -g.height / 2),
-      ];
-      return orientY(new THREE.LatheGeometry(pts, 64), g.axis);
-    }
+    case "tube":
+      return orientY(planarCaps(new THREE.LatheGeometry(filletedProfile(g.outerRadius, g.innerRadius, g.height / 2), 64), g.outerRadius), g.axis);
     case "lathe": {
       const pts = g.profile.map(([r, z]) => new THREE.Vector2(r, z));
       return orientY(new THREE.LatheGeometry(pts, 64), g.axis);

@@ -8,6 +8,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import type { TechnatomyScene } from "@/scene/schema";
 import { evaluateAnimation, type MotionDelta } from "@/scene/kinematics";
 import { sceneBox } from "@/scene/geometry-bounds";
@@ -54,6 +58,12 @@ export class TechnatomyViewer {
   private root = new THREE.Group();
   private key = new THREE.DirectionalLight("#fff6ea", 2.4);
   private floor: THREE.Group | null = null;
+  /** oclusão ambiente (GTAO): só no modo sólido, com peças opacas e sem corte, para não confundir transparência e planos de corte */
+  private composer: EffectComposer | null = null;
+  private renderPass: RenderPass | null = null;
+  private aoPass: GTAOPass | null = null;
+  private aoEligible = true;
+  private aoOn = true;
   private parts = new Map<string, Part>();
   private data: TechnatomyScene | null = null;
   private stages = 1;
@@ -389,7 +399,11 @@ export class TechnatomyViewer {
     const pos = c + this.section.offset * this.extent * 0.6;
     this.clipPlane.set(n, pos);
     const planes = this.section.enabled ? [this.clipPlane] : [];
-    for (const p of this.parts.values()) if (p.material) p.material.clippingPlanes = planes;
+    for (const p of this.parts.values()) {
+      if (!p.material) continue;
+      p.material.clippingPlanes = planes;
+      p.material.clipShadows = true; // a sombra também é cortada, senão o corte projeta a peça inteira
+    }
   }
   select(id: string | null, emit = false) {
     this.selected = id && this.parts.has(id) ? id : null;
@@ -635,6 +649,8 @@ export class TechnatomyViewer {
   resize() {
     const w = this.canvas.clientWidth || 1, h = this.canvas.clientHeight || 1;
     this.renderer.setSize(w, h, false);
+    this.composer?.setPixelRatio(this.renderer.getPixelRatio());
+    this.composer?.setSize(w, h);
     const aspect = w / h;
     this.persp.aspect = aspect;
     this.persp.updateProjectionMatrix();
@@ -652,8 +668,59 @@ export class TechnatomyViewer {
       else cam.setViewOffset(w, h, 0, dy, w, h);
     }
   }
+  /** liga ou desliga a oclusão ambiente (custa GPU; o modo sólido a usa quando as peças são opacas) */
+  setAmbientOcclusion(on: boolean) {
+    this.aoOn = on;
+  }
+  /** plano de corte da câmera ajustado à cena: o buffer de profundidade fica preciso, o que a oclusão ambiente exige */
+  private fitDepthRange() {
+    const d = this.camera.position.distanceTo(this.controls.target);
+    const r = this.frame.radius;
+    const near = Math.max(d - r * 3, r * 0.02, 1e-3);
+    const far = d + r * 6;
+    if (Math.abs(this.camera.near - near) > near * 0.02 || Math.abs(this.camera.far - far) > far * 0.02) {
+      this.camera.near = near;
+      this.camera.far = far;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+  private renderFrame() {
+    this.fitDepthRange();
+    if (!(this.aoOn && this.aoEligible && this.mode === "solid" && !this.section.enabled)) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    if (!this.composer) {
+      const size = this.renderer.getSize(new THREE.Vector2());
+      const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: 4 });
+      const c = new EffectComposer(this.renderer, target);
+      c.setPixelRatio(this.renderer.getPixelRatio());
+      c.setSize(size.x, size.y);
+      this.renderPass = new RenderPass(this.scene, this.camera);
+      this.aoPass = new GTAOPass(this.scene, this.camera, size.x, size.y);
+      this.aoPass.output = GTAOPass.OUTPUT.Default;
+      this.aoPass.blendIntensity = 0.9;
+      this.aoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, radiusExponent: 1, rings: 2, samples: 16 });
+      c.addPass(this.renderPass);
+      c.addPass(this.aoPass);
+      c.addPass(new OutputPass());
+      this.composer = c;
+    }
+    this.renderPass!.camera = this.camera;
+    this.aoPass!.camera = this.camera;
+    this.aoPass!.updateGtaoMaterial({
+      radius: this.frame.radius * 0.1,
+      distanceExponent: 1,
+      thickness: 1,
+      scale: 1,
+      samples: 16,
+      distanceFallOff: 1,
+      screenSpaceRadius: false,
+    });
+    this.composer.render();
+  }
   snapshot(): string {
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     return this.canvas.toDataURL("image/png");
   }
   dispose() {
@@ -666,11 +733,14 @@ export class TechnatomyViewer {
     this.controls.removeEventListener("end", this.onOrbitEnd);
     this.controls.dispose();
     this.clear();
+    this.aoPass?.dispose();
+    this.composer?.dispose();
     this.renderer.dispose();
   }
 
   /* ------------------------------------------------------------------ aparência */
   private applyMode() {
+    let eligible = this.ghosted.size === 0;
     for (const p of this.parts.values()) {
       const visible = !this.isolated || this.isolated.has(p.id);
       p.node.visible = true;
@@ -681,6 +751,7 @@ export class TechnatomyViewer {
       const baseOpacity = m.userData.baseOpacity ?? (m.userData.baseOpacity = m.opacity);
       const baseTransparent = m.userData.baseTransparent ?? (m.userData.baseTransparent = m.transparent);
       const ghost = this.ghosted.has(p.id);
+      if (visible && baseTransparent && baseOpacity < 1) eligible = false;
       if (this.mode === "xray") {
         m.transparent = true;
         m.opacity = 0.16;
@@ -701,6 +772,7 @@ export class TechnatomyViewer {
         (p.edges.material as THREE.LineBasicMaterial).opacity = ghost && this.mode !== "xray" ? 0.32 : 0.85;
       }
     }
+    this.aoEligible = eligible;
     if (this.grid) this.grid.visible = this.gridOn && this.mode !== "wireframe";
     if (this.floor) this.floor.visible = this.mode !== "wireframe";
     const key = [...this.ghosted].sort().join("|");
@@ -850,7 +922,7 @@ export class TechnatomyViewer {
       this.resize();
       if (this.auto && !this.camTween) this.fit(true); // a proporção mudou: o que cabia pode não caber mais
     }
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
 
     this.fpsAcc.frames++;
     this.fpsAcc.time += dt;

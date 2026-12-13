@@ -8,12 +8,13 @@ import { serverEnv } from "./env";
 import { redactSecrets } from "./crypto/vault";
 
 import { HttpError } from "./http-error";
+import { isJsonContentType, parseClientIp } from "./request-guards";
 export { HttpError };
 
 const MAX_JSON_BYTES = 256 * 1024;
 
 export function clientIp(req: NextRequest): string | undefined {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || undefined;
+  return parseClientIp(req.headers.get("x-forwarded-for"));
 }
 
 /**
@@ -63,7 +64,7 @@ export function apiRoute<S extends z.ZodType | undefined = undefined>(opts: Opti
       if (opts.body) {
         const len = Number(req.headers.get("content-length") ?? 0);
         if (len > MAX_JSON_BYTES) throw new HttpError(413, "too_large", "Corpo da requisição grande demais.");
-        if (!req.headers.get("content-type")?.includes("application/json")) throw new HttpError(415, "bad_content_type", "Envie JSON.");
+        if (!isJsonContentType(req.headers.get("content-type"))) throw new HttpError(415, "bad_content_type", "Envie JSON.");
         const text = await req.text();
         if (text.length > MAX_JSON_BYTES) throw new HttpError(413, "too_large", "Corpo da requisição grande demais.");
         let raw: unknown;

@@ -1,6 +1,7 @@
 import { withContext, asSystem, type DbContext, type Tx } from "../db";
 import { getAiSettings, monthSpendUsd } from "./settings";
 import { HttpError } from "../http-error";
+import { hasActiveCredential } from "./credentials";
 
 export interface EnqueueInput { projectId: string; prompt: string; mode: "create" | "refine"; profile?: string }
 
@@ -8,7 +9,8 @@ export interface EnqueueInput { projectId: string; prompt: string; mode: "create
  * Enfileira uma geração. Regras de negócio no servidor (não no cliente):
  *  - o projeto precisa ser do usuário (a RLS garante: senão o select volta vazio);
  *  - orçamento mensal global e limite diário por usuário;
- *  - refine exige versão atual; no máximo um job ativo por projeto.
+ *  - refine exige versão atual; no máximo um job ativo por projeto;
+ *  - sem chave da Anthropic cadastrada o pedido é recusado na hora, em vez de falhar depois na fila.
  */
 export async function enqueueGeneration(ctx: DbContext & { userId: string }, input: EnqueueInput) {
   return withContext(ctx, async (tx) => {
@@ -17,6 +19,9 @@ export async function enqueueGeneration(ctx: DbContext & { userId: string }, inp
     if (!project || project.owner_id !== ctx.userId) throw new HttpError(404, "not_found", "Projeto não encontrado.");
     if (input.mode === "refine" && !project.current_version_id) throw new HttpError(409, "no_version", "Gere a primeira versão antes de refinar.");
 
+    if (!(await asSystem(hasActiveCredential))) {
+      throw new HttpError(409, "no_ai_key", "A chave da API da Anthropic ainda não foi cadastrada. Um administrador cadastra em Admin → Chave de IA.");
+    }
     const settings = await asSystem((stx) => getAiSettings(stx));
     const spent = await asSystem((stx) => monthSpendUsd(stx));
     if (spent >= settings.monthlyBudgetUsd) throw new HttpError(402, "budget_exhausted", "O orçamento mensal de IA foi atingido. Um administrador pode ajustá-lo.");
@@ -40,12 +45,21 @@ export interface ClaimedJob {
   base_version_id: string | null; profile: string; attempts: number; max_attempts: number;
 }
 
-/** Reivindica o próximo job com FOR UPDATE SKIP LOCKED (vários workers sem disputa). */
-export async function claimNextJob(workerId: string): Promise<ClaimedJob | null> {
+/**
+ * Reivindica o próximo job com FOR UPDATE SKIP LOCKED (vários executores sem disputa).
+ * maxRunning limita quantos jobs rodam ao mesmo tempo no sistema todo; é um limite brando (duas reivindicações
+ * simultâneas podem passar juntas pela contagem), suficiente para conter gasto e carga.
+ */
+export async function claimNextJob(workerId: string, maxRunning?: number): Promise<ClaimedJob | null> {
+  const max = maxRunning ?? null;
   const [job] = await asSystem((tx) => tx<ClaimedJob[]>`
     update generation_jobs set status = 'running', locked_by = ${workerId}, locked_at = now(),
       started_at = coalesce(started_at, now()), attempts = attempts + 1
-    where id = (select id from generation_jobs where status = 'queued' order by created_at for update skip locked limit 1)
+    where id = (
+      select id from generation_jobs
+      where status = 'queued'
+        and (${max}::int is null or (select count(*) from generation_jobs r where r.status = 'running') < ${max}::int)
+      order by created_at for update skip locked limit 1)
     returning id, project_id, user_id, prompt, mode, base_version_id, profile, attempts, max_attempts`);
   return job ?? null;
 }

@@ -7,6 +7,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { asSystem, withContext } from "@/server/db";
 import { enqueueGeneration, claimNextJob } from "@/server/ai/jobs";
+import { drainOne } from "@/server/ai/runner";
+import { storeCredential } from "@/server/ai/credentials";
 import { runGeneration, failJob } from "@/server/ai/pipeline";
 import type { GenerationRequest, GenerationResult, SceneGenerator } from "@/server/ai/generator";
 import { seedReferenceData } from "@/server/seed";
@@ -28,6 +30,7 @@ class ScriptedGenerator implements SceneGenerator {
 }
 
 const good = (): GeneratedScene => decompileScene(parseSceneOrThrow(bldcScene));
+const FAKE_KEY = `sk-ant-${"t".repeat(40)}`;
 let user: string;
 
 beforeAll(async () => {
@@ -35,6 +38,8 @@ beforeAll(async () => {
   await asSystem((tx) => tx`truncate prompt_templates, prompt_versions, generation_profiles, ai_models, system_settings, skill_registry cascade`);
   await asSystem((tx) => seedReferenceData(tx, null));
   user = await createUser("eng@test.local", "editor");
+  // chave fictícia: o enfileiramento exige uma credencial cadastrada, mas o provedor destes testes é um dublê
+  await asSystem((tx) => storeCredential(tx, { apiKey: FAKE_KEY, label: "teste", actorId: user }));
 });
 afterAll(closeDb);
 
@@ -111,10 +116,103 @@ describe("pipeline de geração", () => {
     await asSystem((tx) => tx`update generation_jobs set status = 'cancelled' where project_id = ${projectId}`);
   });
 
+  it("recusa enfileirar sem chave da Anthropic cadastrada, sem criar job", async () => {
+    const projectId = await newProject();
+    await asSystem((tx) => tx`update ai_credentials set revoked_at = now(), status = 'revoked'`);
+    await expect(enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "abc", mode: "create" })).rejects.toThrow(/chave da API da Anthropic/);
+    const jobs = await asSystem((tx) => tx`select 1 from generation_jobs where project_id = ${projectId}`);
+    expect(jobs).toHaveLength(0);
+    await asSystem((tx) => storeCredential(tx, { apiKey: FAKE_KEY, label: "teste", actorId: user }));
+  });
+
   it("respeita o orçamento mensal", async () => {
     await asSystem((tx) => tx`insert into usage_events (user_id, kind, model, cost_usd, ok) values (${user}, 'generation', 'x', 1000, true)`);
     const projectId = await newProject();
     await expect(enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "abc", mode: "create" })).rejects.toThrow(/orçamento/);
-    await asSystem((tx) => tx`delete from usage_events where cost_usd = 1000`);
+    // o livro de uso é somente-acréscimo: sem política de DELETE na RLS, nem o contexto de sistema apaga um lançamento
+    const removed = await asSystem((tx) => tx`delete from usage_events where cost_usd = 1000`);
+    expect(removed.count).toBe(0);
+    // limpeza do teste: TRUNCATE depende do privilégio de tabela (papel do banco de teste), não da RLS
+    await asSystem((tx) => tx`truncate usage_events`);
   });
 });
+
+describe("executor inline (serverless)", () => {
+  const status = async (jobId: string) => (await asSystem((tx) => tx<{ status: string; error: string | null; attempts: number }[]>`select status, error, attempts from generation_jobs where id = ${jobId}`))[0]!;
+
+  it("processa um job da fila do começo ao fim e não faz nada com a fila vazia", async () => {
+    const projectId = await newProject();
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "motor BLDC", mode: "create" });
+    const gen = new ScriptedGenerator([{ output: good() }]);
+    expect(await drainOne(async () => gen)).toBe(jobId);
+    expect((await status(jobId)).status).toBe("succeeded");
+    expect(gen.calls[0]!.timeoutMs).toBeGreaterThan(200_000);   // a chamada recebe o prazo que resta da função
+    expect(await drainOne(async () => gen)).toBeNull();
+  });
+
+  it("falha explicada vira job failed, sem exceção para quem disparou", async () => {
+    const projectId = await newProject();
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "algo", mode: "create" });
+    await drainOne(async () => new ScriptedGenerator([{ stopReason: "refusal", refusalCategory: "cyber" }]));
+    const j = await status(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toContain("cyber");
+  });
+
+  it("sem tempo para uma chamada, falha sem chamar (e sem cobrar) o provedor", async () => {
+    const projectId = await newProject();
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "algo", mode: "create" });
+    const gen = new ScriptedGenerator([{ output: good() }]);
+    await drainOne(async () => gen, 20_000);
+    expect(gen.calls).toHaveLength(0);
+    const j = await status(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toMatch(/tempo máximo/);
+  });
+
+  it("não inicia o reparo quando não sobra tempo para ele", async () => {
+    const projectId = await newProject();
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "motor", mode: "create" });
+    const bad = good();
+    bad.animations[0]!.motions.push({ type: "slider_crank", component: bad.components[2]!.id, axis: "z", crankRadius: 50, rodLength: 10, turnsPerCycle: 1, phaseDeg: 0 });
+    // primeira chamada consome o orçamento: sobra menos que o mínimo para outra
+    class SlowGenerator extends ScriptedGenerator {
+      override async generate(req: GenerationRequest) { await new Promise((r) => setTimeout(r, 1500)); return super.generate(req); }
+    }
+    const gen = new SlowGenerator([{ output: bad }, { output: good() }]);
+    await drainOne(async () => gen, 12_000 + 25_000 + 1_000);
+    expect(gen.calls).toHaveLength(1);
+    const j = await status(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toMatch(/não sobrou tempo para o reparo/);
+  });
+
+  it("erro transitório devolve o job à fila e a execução seguinte conclui", async () => {
+    const projectId = await newProject();
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "motor", mode: "create" });
+    await drainOne(async () => ({ generate: async () => { throw new Error("503 — sobrecarga"); } }));
+    expect(await status(jobId)).toMatchObject({ status: "queued", attempts: 1 });
+    await drainOne(async () => new ScriptedGenerator([{ output: good() }]));
+    expect(await status(jobId)).toMatchObject({ status: "succeeded", attempts: 2 });
+  });
+
+  it("respeita o limite de gerações simultâneas ao reivindicar", async () => {
+    const a = await newProject(), b = await newProject();
+    const ja = await enqueueGeneration({ userId: user, role: "editor" }, { projectId: a, prompt: "aaa", mode: "create" });
+    const jb = await enqueueGeneration({ userId: user, role: "editor" }, { projectId: b, prompt: "bbb", mode: "create" });
+    expect((await claimNextJob("t1", 1))?.id).toBe(ja);
+    expect(await claimNextJob("t2", 1)).toBeNull();          // já há 1 rodando
+    expect((await claimNextJob("t2", 2))?.id).toBe(jb);
+    await asSystem((tx) => tx`update generation_jobs set status = 'cancelled' where id in (${ja}, ${jb})`);
+  });
+
+  it("job preso numa função encerrada volta à fila na execução seguinte", async () => {
+    const projectId = await newProject();
+    const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "motor", mode: "create" });
+    await claimNextJob("inline:morta");
+    await asSystem((tx) => tx`update generation_jobs set locked_at = now() - interval '10 minutes' where id = ${jobId}`);
+    expect(await drainOne(async () => new ScriptedGenerator([{ output: good() }]))).toBe(jobId);
+    expect(await status(jobId)).toMatchObject({ status: "succeeded", attempts: 2 });
+  });
+});
+

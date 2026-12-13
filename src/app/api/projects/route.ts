@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { apiRoute } from "@/server/http";
 import { withContext } from "@/server/db";
-import { audit } from "@/server/audit";
+import { createProject } from "@/server/projects";
 
 export const GET = apiRoute({}, async ({ user }) => {
   const rows = await withContext({ userId: user!.id, role: user!.role }, (tx) => tx`
@@ -15,11 +15,5 @@ export const GET = apiRoute({}, async ({ user }) => {
 
 const Create = z.object({ title: z.string().trim().min(1).max(160).optional(), description: z.string().max(2000).optional() });
 
-export const POST = apiRoute({ permission: "project.create", body: Create, rate: { scope: "project-create", limit: 30, windowSeconds: 3600 } }, async ({ user, body, ip }) => {
-  const [p] = await withContext({ userId: user!.id, role: user!.role }, async (tx) => {
-    const r = await tx<{ id: string }[]>`insert into projects (owner_id, title, description) values (${user!.id}, ${body.title ?? "Novo projeto"}, ${body.description ?? ""}) returning id`;
-    await audit(tx, { actorId: user!.id, action: "project.created", targetType: "project", targetId: r[0]!.id, ip });
-    return r;
-  });
-  return { id: p!.id };
-});
+export const POST = apiRoute({ permission: "project.create", body: Create, rate: { scope: "project-create", limit: 30, windowSeconds: 3600 } },
+  async ({ user, body, ip }) => ({ id: await createProject(user!, body, ip) }));

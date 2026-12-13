@@ -7,6 +7,8 @@ export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface GenerationRequest {
   system: string; user: string; model: string; effort: Effort; maxTokens: number;
+  /** Prazo rígido desta chamada (ms). Usado quando a execução tem tempo máximo, como numa função serverless. */
+  timeoutMs?: number;
 }
 export interface GenerationResult {
   output: GeneratedScene | null;
@@ -46,7 +48,8 @@ export class AnthropicSceneGenerator implements SceneGenerator {
       system: [{ type: "text", text: req.system, cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content: req.user }],
       ...(fallback ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
-    });
+      // O `timeout` do cliente não cobre o corpo de um stream; o prazo total precisa de um sinal de aborto.
+    }, req.timeoutMs ? { signal: AbortSignal.timeout(req.timeoutMs) } : undefined);
     const msg = await stream.finalMessage();
     const fallbackUsed = (msg.usage.iterations ?? []).some((it) => (it as { type?: string }).type === "fallback_message");
     return {

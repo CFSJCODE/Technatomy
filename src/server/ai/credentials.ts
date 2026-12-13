@@ -43,6 +43,12 @@ export async function revokeCredential(tx: Tx, id: string, actorId: string, ip?:
   return r.count > 0;
 }
 
+/** Há uma chave utilizável? Não decifra nada: serve para recusar um pedido antes de enfileirá-lo. */
+export async function hasActiveCredential(tx: Tx): Promise<boolean> {
+  const rows = await tx`select 1 from ai_credentials where provider = 'anthropic' and revoked_at is null and status <> 'invalid' limit 1`;
+  return rows.length > 0;
+}
+
 /** Só o servidor/worker chama isto. Retorna null se não houver chave ativa. */
 export async function getActiveApiKey(): Promise<{ id: string; apiKey: string } | null> {
   return asSystem(async (tx) => {
@@ -105,6 +111,7 @@ export function describeApiError(e: unknown): string {
   if (e instanceof Anthropic.NotFoundError) return "404 — modelo ou recurso não encontrado para esta conta.";
   if (e instanceof Anthropic.RateLimitError) return "429 — limite de taxa da Anthropic atingido.";
   if (e instanceof Anthropic.APIConnectionTimeoutError) return "Tempo esgotado ao falar com a API.";
+  if (e instanceof Anthropic.APIUserAbortError || (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError"))) return "Tempo esgotado: a resposta passou do prazo desta execução.";
   if (e instanceof Anthropic.APIConnectionError) return "Falha de conexão com a API da Anthropic.";
   if (e instanceof Anthropic.APIError) return redactSecrets(`${e.status ?? "?"} — ${e.message}`).slice(0, 400);
   return redactSecrets(String(e instanceof Error ? e.message : e)).slice(0, 400);

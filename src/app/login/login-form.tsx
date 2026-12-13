@@ -20,7 +20,7 @@ export function LoginForm({ next }: { next: string }) {
       <label className="block">E-mail<input name="email" type="email" required autoComplete="username" className={field} /></label>
       <label className="block">Senha<input name="password" type="password" required autoComplete="current-password" className={field} /></label>
       {error && <p role="alert" className="text-[var(--tn-danger)]">⚠ {error}</p>}
-      <button disabled={busy} className="rounded-[6px] bg-[var(--tn-accent)] px-4 py-2 font-medium text-[var(--tn-on-accent)] disabled:opacity-60">{busy ? "Entrando…" : "Entrar"}</button>
+      <button type="submit" disabled={busy} className="rounded-[6px] bg-[var(--tn-accent)] px-4 py-2 font-medium text-[var(--tn-on-accent)] disabled:opacity-60">{busy ? "Entrando…" : "Entrar"}</button>
     </form>
   );
 }

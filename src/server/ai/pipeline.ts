@@ -1,5 +1,6 @@
 /**
- * Pipeline de geração (executado SOMENTE no worker, nunca na requisição HTTP).
+ * Pipeline de geração. Roda fora do ciclo de resposta HTTP: no worker dedicado (`npm run worker`) ou, em ambientes
+ * serverless, dentro da função depois que a resposta já foi enviada (ver runner.ts). Não executa código gerado.
  *
  * Mapeamento das 18 etapas da diretiva (§9) — o que é feito pela IA (uma chamada estruturada)
  * e o que é determinístico:
@@ -40,8 +41,19 @@ async function loadPrompt(key: string): Promise<{ content: string; versionId: st
 /** Neutraliza tentativas de fechar a tag de dados e "sair" do bloco do usuário. */
 const fence = (s: string) => s.replace(/<\/?(descricao_do_usuario|alteracao_pedida|cena_atual|problemas)>/gi, "[tag removida]");
 
-export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: { timeoutMs: number; maxRetries: number }) => Promise<SceneGenerator>) {
+export interface RunOptions {
+  /** Instante (epoch ms) em que a execução precisa ter terminado. Ausente = sem limite (worker dedicado). */
+  deadline?: number;
+}
+/** Folga para compilar, validar e gravar depois da última chamada ao modelo. */
+const DEADLINE_MARGIN_MS = 12_000;
+/** Abaixo disso não vale iniciar uma chamada: ela seria cortada antes de terminar e ainda assim cobrada. */
+const MIN_CALL_MS = 25_000;
+const OUT_OF_TIME = "A geração passou do tempo máximo deste ambiente. Use um perfil mais rápido ou peça menos detalhes.";
+
+export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: { timeoutMs: number; maxRetries: number }) => Promise<SceneGenerator>, opts: RunOptions = {}) {
   const settings = await asSystem(getAiSettings);
+  const remaining = () => (opts.deadline === undefined ? Infinity : opts.deadline - Date.now() - DEADLINE_MARGIN_MS);
 
   const ctx = await recordStep(null, job.id, "context", async () => {
     const [profile] = await asSystem((tx) => tx<Profile[]>`select id, model, effort, max_tokens from generation_profiles where id = ${job.profile} and enabled`);
@@ -62,16 +74,22 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
     };
   });
 
-  const generator = await makeGenerator({ timeoutMs: settings.timeoutMs, maxRetries: settings.maxRetries });
+  const generator = await makeGenerator({ timeoutMs: Math.min(settings.timeoutMs, Math.max(remaining(), MIN_CALL_MS)), maxRetries: settings.maxRetries });
 
   const call = async (step: string, user: string): Promise<GeneratedScene> =>
     recordStep(null, job.id, step, async () => {
+      const budget = remaining();
+      if (budget < MIN_CALL_MS) throw new PipelineError(OUT_OF_TIME);
       let r: GenerationResult;
       try {
-        r = await generator.generate({ system: ctx.system.content, user, model: ctx.profile.model, effort: ctx.profile.effort, maxTokens: ctx.profile.max_tokens });
+        r = await generator.generate({ system: ctx.system.content, user, model: ctx.profile.model, effort: ctx.profile.effort, maxTokens: ctx.profile.max_tokens,
+          ...(Number.isFinite(budget) ? { timeoutMs: budget } : {}) });
       } catch (e) {
         const detail = describeApiError(e);
         await logUsage(job, ctx.profile.model, null, 0, false, detail);
+        // Com prazo, repetir um pedido que estourou o tempo só gastaria de novo para estourar outra vez.
+        const timedOut = /^Tempo esgotado/.test(detail);
+        if (timedOut && opts.deadline !== undefined) throw new PipelineError(OUT_OF_TIME);
         throw new PipelineError(detail, /^(429|5\d\d)|conexão|Tempo esgotado/.test(detail));
       }
       const cost = estimateCostUsd(r.usage, ctx.price);
@@ -91,7 +109,9 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
     prompt: fence(job.prompt),
     scene: ctx.baseScene ? fence(JSON.stringify(decompileScene(ctx.baseScene))) : "",
   };
+  const firstCallAt = Date.now();
   let generated = await call("generate", renderPrompt(ctx.task.content, vars));
+  const firstCallMs = Date.now() - firstCallAt;
 
   const sceneId = ctx.baseScene?.id ?? `p-${job.project_id.slice(0, 8)}`;
   const compileAndValidate = (g: GeneratedScene, step: string) =>
@@ -108,6 +128,10 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
 
   let result = await compileAndValidate(generated, "validate");
   for (let attempt = 1; result.errors.length && attempt <= settings.repairAttempts; attempt++) {
+    // O reparo reenvia a cena inteira e costuma levar o mesmo tempo da primeira chamada: sem esse tempo, não começa.
+    if (remaining() < Math.max(firstCallMs, MIN_CALL_MS)) {
+      throw new PipelineError(`A cena gerada tinha erros de validação e não sobrou tempo para o reparo automático neste ambiente: ${result.errors.slice(0, 3).map((e) => e.message).join("; ")}`);
+    }
     const issues = result.errors.slice(0, 40).map((i: Issue) => `- [${i.code}] ${i.path}: ${i.message}`).join("\n");
     const repairUser = `${renderPrompt(ctx.task.content, vars)}\n\n<resposta_anterior>\n${JSON.stringify(generated)}\n</resposta_anterior>\n\n${renderPrompt(ctx.repair.content, { issues })}`;
     generated = await call(`repair_${attempt}`, repairUser);
@@ -145,7 +169,12 @@ async function logUsage(job: ClaimedJob, model: string, r: GenerationResult | nu
 export async function failJob(job: ClaimedJob, e: unknown) {
   const pe = e instanceof PipelineError ? e : new PipelineError("Erro interno no pipeline de geração.");
   if (!(e instanceof PipelineError)) console.error(JSON.stringify({ level: "error", job: job.id, error: redactSecrets(String(e instanceof Error ? e.stack : e)) }));
-  const retry = pe.retryable && job.attempts < job.max_attempts;
-  await asSystem((tx) => tx`update generation_jobs set status = ${retry ? "queued" : "failed"}, locked_by = null, locked_at = null,
-    error = ${redactSecrets(pe.message).slice(0, 500)}, finished_at = ${retry ? null : new Date()} where id = ${job.id}`);
+  await asSystem(async (tx) => {
+    // Um projeto excluído durante a geração não volta para a fila: a nova tentativa gastaria outra chamada com ele.
+    // (No contexto de sistema, sem o escopo de lixeira, um projeto excluído simplesmente não é encontrado.)
+    const retry = pe.retryable && job.attempts < job.max_attempts
+      && (await tx`select 1 from projects where id = ${job.project_id}`).length > 0;
+    await tx`update generation_jobs set status = ${retry ? "queued" : "failed"}, locked_by = null, locked_at = null,
+      error = ${redactSecrets(pe.message).slice(0, 500)}, finished_at = ${retry ? null : new Date()} where id = ${job.id}`;
+  });
 }

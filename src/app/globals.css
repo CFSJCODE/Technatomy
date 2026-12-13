@@ -80,6 +80,9 @@ html, body { background: var(--tn-bg); color: var(--tn-text); }
 body { font-family: var(--font-sans); font-size: 14px; line-height: 1.5; }
 
 :focus-visible { outline: 2px solid var(--tn-focus); outline-offset: 2px; }
+/* linha da hierarquia do Studio: o anel de foco contorna a linha inteira, não só o texto do botão */
+[data-node]:has(> [data-select]:focus-visible) { outline: 2px solid var(--tn-focus); outline-offset: -2px; }
+[data-node] > [data-select]:focus-visible { outline: none; }
 
 /* motion: micro 200ms / painéis 300ms / grandes ≤600ms; só transform e opacity */
 @media (prefers-reduced-motion: reduce) {
@@ -88,3 +91,22 @@ body { font-family: var(--font-sans); font-size: 14px; line-height: 1.5; }
 
 .tn-glass { background: var(--tn-glass); backdrop-filter: blur(14px); }
 @supports not (backdrop-filter: blur(1px)) { .tn-glass { background: var(--tn-surface-1); } }
+
+/* controle deslizante com trilho e polegar visíveis (≥3:1) */
+.tn-range { appearance: none; height: 4px; border-radius: 999px; background: var(--tn-surface-3); outline-offset: 4px; }
+.tn-range::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; border-radius: 999px; background: var(--tn-accent); border: 2px solid var(--tn-bg); }
+.tn-range::-moz-range-thumb { width: 12px; height: 12px; border-radius: 999px; background: var(--tn-accent); border: 2px solid var(--tn-bg); }
+.tn-range:disabled { opacity: 0.4; }
+
+/* entrada de conteúdo: só transform/opacity, 300 ms; desligada sob reduced-motion */
+@keyframes tn-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+.tn-rise { animation: tn-rise 320ms var(--ease-out-tn) both; }
+@media (prefers-reduced-motion: reduce) { .tn-rise { animation: none; } }
+
+/* grade técnica de fundo (decorativa) */
+.tn-grid-bg {
+  background-image:
+    linear-gradient(to right, rgb(45 212 191 / 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(45 212 191 / 0.06) 1px, transparent 1px);
+  background-size: 32px 32px;
+}

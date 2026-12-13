@@ -3,7 +3,11 @@ import { serverEnv } from "./env";
 
 export type Role = "super_admin" | "admin" | "editor" | "viewer";
 /** Contexto de segurança de uma transação. "system" = worker/scripts; "anonymous" = visitante. */
-export interface DbContext { userId: string | null; role: Role | "system" | "anonymous" }
+export interface DbContext {
+  userId: string | null; role: Role | "system" | "anonymous";
+  /** Lixeira: a transação também enxerga os projetos excluídos do próprio usuário. Só para excluir, restaurar ou listar a lixeira. */
+  trash?: boolean;
+}
 export type Tx = postgres.TransactionSql;
 
 const g = globalThis as unknown as { __technatomySql?: postgres.Sql };
@@ -18,13 +22,14 @@ export function db(): postgres.Sql {
 }
 
 /**
- * Executa fn numa transação com app.user_id/app.role definidos via set_config(..., true),
+ * Executa fn numa transação com app.user_id/app.role/app.trash definidos via set_config(..., true),
  * ou seja, válidos SÓ nesta transação. As políticas RLS (FORCE) leem esses valores,
  * então um bug de autorização na aplicação ainda esbarra no banco.
  */
 export async function withContext<T>(ctx: DbContext, fn: (tx: Tx) => Promise<T>): Promise<T> {
   return db().begin(async (tx) => {
-    await tx`select set_config('app.user_id', ${ctx.userId ?? ""}, true), set_config('app.role', ${ctx.role}, true)`;
+    await tx`select set_config('app.user_id', ${ctx.userId ?? ""}, true), set_config('app.role', ${ctx.role}, true),
+      set_config('app.trash', ${ctx.trash ? "on" : "off"}, true)`;
     return fn(tx);
   }) as Promise<T>;
 }

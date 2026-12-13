@@ -1,12 +1,18 @@
 import { z } from "zod";
 import { apiRoute, HttpError } from "@/server/http";
 import { withContext } from "@/server/db";
-import { audit } from "@/server/audit";
+import { softDeleteProject, updateProject } from "@/server/projects";
 
 const uuid = z.string().uuid();
 
-export const GET = apiRoute({}, async ({ user, params }) => {
+/** Um id que não é UUID nem chega ao banco (o cast falharia com erro 500 em vez de 404). */
+function projectId(params: Record<string, string>): string {
   if (!uuid.safeParse(params.id).success) throw new HttpError(404, "not_found", "Projeto não encontrado.");
+  return params.id!;
+}
+
+export const GET = apiRoute({}, async ({ user, params }) => {
+  projectId(params);
   return withContext({ userId: user!.id, role: user!.role }, async (tx) => {
     const [project] = await tx`select p.id, p.title, p.description, p.domain, p.visibility, p.tags, p.license, p.owner_id = ${user!.id} as mine,
       p.current_version_id, p.created_at, p.updated_at from projects p where p.id = ${params.id!}`;
@@ -27,27 +33,11 @@ const Patch = z.object({
 });
 
 export const PATCH = apiRoute({ permission: "project.create", body: Patch }, async ({ user, params, body, ip }) => {
-  return withContext({ userId: user!.id, role: user!.role }, async (tx) => {
-    if (body.currentVersionId) {
-      const [v] = await tx`select 1 from scene_versions where id = ${body.currentVersionId} and project_id = ${params.id!}`;
-      if (!v) throw new HttpError(400, "bad_version", "Versão não pertence ao projeto.");
-    }
-    const r = await tx`update projects set
-      title = coalesce(${body.title ?? null}, title), description = coalesce(${body.description ?? null}, description),
-      visibility = coalesce(${body.visibility ?? null}, visibility), tags = coalesce(${body.tags ?? null}, tags),
-      current_version_id = coalesce(${body.currentVersionId ?? null}, current_version_id), updated_at = now()
-      where id = ${params.id!} and owner_id = ${user!.id}`;
-    if (!r.count) throw new HttpError(404, "not_found", "Projeto não encontrado.");
-    await audit(tx, { actorId: user!.id, action: "project.updated", targetType: "project", targetId: params.id!, ip, details: { fields: Object.keys(body) } });
-    return { ok: true };
-  });
+  await updateProject(user!, projectId(params), body, ip);
+  return { ok: true };
 });
 
 export const DELETE = apiRoute({ permission: "project.create" }, async ({ user, params, ip }) => {
-  return withContext({ userId: user!.id, role: user!.role }, async (tx) => {
-    const r = await tx`update projects set deleted_at = now() where id = ${params.id!} and (owner_id = ${user!.id} or ${user!.role} in ('admin','super_admin'))`;
-    if (!r.count) throw new HttpError(404, "not_found", "Projeto não encontrado.");
-    await audit(tx, { actorId: user!.id, action: "project.deleted", targetType: "project", targetId: params.id!, ip });
-    return { ok: true };
-  });
+  await softDeleteProject(user!, projectId(params), ip);
+  return { ok: true };
 });

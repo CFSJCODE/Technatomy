@@ -37,6 +37,8 @@ export interface ViewerEvents {
   onSelect?: (id: string | null) => void;
   onHover?: (id: string | null) => void;
   onFrame?: (info: { fps: number; phase: number; explode: number }) => void;
+  /** nomes das peças tornadas translúcidas para revelar a peça em foco (vazio = nenhuma) */
+  onGhost?: (ids: string[]) => void;
 }
 
 const DEG = Math.PI / 180;
@@ -70,6 +72,22 @@ export class TechnatomyViewer {
   private selected: string | null = null;
   private hovered: string | null = null;
   private isolated: Set<string> | null = null;
+  /** peças renderizadas como "fantasma" porque encobrem a peça em foco (corte automático) */
+  private ghosted = new Set<string>();
+  /** peça revelada pelo corte automático (definida por focus(); acompanha a seleção; limpa ao desselecionar) */
+  private focusId: string | null = null;
+  private ghostKey = "";
+  /** a câmera está num voo de foco (perto de uma peça). fit() encerra. */
+  private focusActive = false;
+  /** enquadramento automático: a câmera reenquadra a montagem quando ela muda de tamanho, até o usuário dar zoom ou pan */
+  private auto = true;
+  private fitRef = { dist: 0, target: new THREE.Vector3() };
+  /** faixas do viewport cobertas por painéis flutuantes (px): o enquadramento usa só a área livre */
+  private insets = { top: 0, bottom: 0 };
+  private insetNow = { top: 0, bottom: 0 };
+  private lastSize = { w: 0, h: 0 };
+  private grid: THREE.GridHelper | null = null;
+  private gridOn = true;
   private animationId: string | null = null;
   private playing = false;
   private speed = 1;
@@ -90,6 +108,7 @@ export class TechnatomyViewer {
     this.renderer.localClippingEnabled = true;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.12;
     this.reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 
     this.scene.background = new THREE.Color("#0a0e14");
@@ -101,6 +120,8 @@ export class TechnatomyViewer {
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = !this.reducedMotion;
     this.controls.dampingFactor = 0.12;
+    this.controls.addEventListener("start", this.onOrbitStart);
+    this.controls.addEventListener("end", this.onOrbitEnd);
 
     // iluminação de estúdio neutra (não compete com cores que carregam significado)
     this.scene.add(new THREE.HemisphereLight("#dfe9f3", "#1a2230", 1.1));
@@ -114,7 +135,7 @@ export class TechnatomyViewer {
     // mapa de ambiente neutro: metais PBR precisam de algo para refletir
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.55;
+    this.scene.environmentIntensity = 0.95;
     pmrem.dispose();
 
     canvas.addEventListener("pointermove", this.onPointerMove);
@@ -191,9 +212,50 @@ export class TechnatomyViewer {
     for (const p of this.parts.values()) p.node.position.copy(p.rest);
     fb.getBoundingSphere(this.frame);
     this.center.copy(this.frame.center);
+    this.buildGrid(fb);
     this.applyMode();
     this.applySection();
     this.setView("iso", true);
+  }
+
+  /** grade de chão discreta sob a montagem: referência espacial (escala e "para baixo") sem competir com as peças */
+  private buildGrid(box: THREE.Box3) {
+    if (this.grid) {
+      this.scene.remove(this.grid);
+      this.grid.geometry.dispose();
+      (this.grid.material as THREE.Material).dispose();
+      this.grid = null;
+    }
+    const size = Math.max(this.frame.radius * 5, 10);
+    // passo em potência de 10 mm (1, 10, 100…), para a grade funcionar como régua
+    const step = Math.pow(10, Math.max(0, Math.round(Math.log10(size / 30))));
+    const divisions = Math.min(200, Math.max(4, Math.round(size / step)));
+    const g = new THREE.GridHelper(divisions * step, divisions, "#27485a", "#16212c");
+    g.rotation.x = Math.PI / 2; // GridHelper nasce no plano XZ; nosso "para cima" é +Z
+    g.position.set(this.frame.center.x, this.frame.center.y, box.min.z - this.frame.radius * 0.02);
+    const m = g.material as THREE.LineBasicMaterial;
+    m.transparent = true;
+    m.opacity = 0.55;
+    m.depthWrite = false;
+    g.visible = this.gridOn;
+    this.grid = g;
+    this.scene.add(g);
+  }
+  setGrid(on: boolean) {
+    this.gridOn = on;
+    if (this.grid) this.grid.visible = on;
+  }
+  /**
+   * Faixas do viewport cobertas por painéis flutuantes (legenda do tour, barras da vitrine). O ponto principal da
+   * projeção é deslocado para o centro da área livre e o enquadramento passa a caber nela.
+   */
+  setViewInsets(insets: { top?: number; bottom?: number }, immediate = false) {
+    this.insets = { top: Math.max(0, insets.top ?? 0), bottom: Math.max(0, insets.bottom ?? 0) };
+    if (immediate || this.reducedMotion) {
+      this.insetNow = { ...this.insets };
+      this.resize();
+    }
+    if (this.auto) this.fit(immediate);
   }
 
   private clear() {
@@ -208,12 +270,23 @@ export class TechnatomyViewer {
     this.parts.clear();
     this.selected = this.hovered = null;
     this.isolated = null;
+    this.ghosted.clear();
+    this.focusId = null;
+    this.focusActive = false;
+    this.auto = true;
+    this.camTween = null;
   }
 
   /* ------------------------------------------------------------------ controles públicos */
   setExplode(e: number, immediate = false) {
+    const prev = this.explodeTarget;
     this.explodeTarget = Math.min(1, Math.max(0, e));
     if (immediate || this.reducedMotion) this.explodeValue = this.explodeTarget;
+    if (prev === this.explodeTarget) return;
+    // a montagem muda de tamanho e a peça em foco muda de lugar: a câmera vai junto, para onde elas estarão
+    if (this.focusId && this.focusActive) this.focus(this.focusId);
+    else if (this.auto) this.fit(immediate);
+    else this.reghost(this.camera.position, this.explodeTarget);
   }
   getExplode() {
     return this.explodeTarget;
@@ -255,14 +328,37 @@ export class TechnatomyViewer {
   }
   select(id: string | null, emit = false) {
     this.selected = id && this.parts.has(id) ? id : null;
-    this.applyHighlight();
+    const hadGhost = this.ghosted.size > 0;
+    if (!this.selected) {
+      this.focusId = null;
+      this.ghosted.clear();
+    } else {
+      // com o corte automático ativo, a revelação passa para a nova seleção (a câmera não se move)
+      if (this.focusId && this.focusId !== this.selected) this.focusId = this.selected;
+      this.ghosted.delete(this.selected);
+    }
+    if (hadGhost) this.applyMode();
+    else this.applyHighlight();
+    // Seleção limpa depois de um voo de foco: volta ao enquadramento da montagem. Sem isso a câmera ficava colada
+    // numa peça que acabou de voltar a ser opaca, e o viewport inteiro virava uma superfície cinza.
+    if (!this.selected && this.focusActive) this.fit();
     if (emit) this.events.onSelect?.(this.selected);
+  }
+  /** Zoom pela roda do mouse / pinça. Desligado, a roda volta a rolar a página (vitrines embutidas). */
+  setZoomEnabled(on: boolean) {
+    this.controls.enableZoom = on;
+  }
+  /** Rotação lenta da câmera (vitrine). Desligada sob prefers-reduced-motion. */
+  setAutoRotate(on: boolean, speed = 0.6) {
+    this.controls.autoRotate = on && !this.reducedMotion;
+    this.controls.autoRotateSpeed = speed;
   }
   getSelected() {
     return this.selected;
   }
   /** isola um conjunto de componentes (com seus descendentes); null mostra tudo */
   isolate(ids: string[] | null) {
+    const before = this.isolated;
     if (!ids || !ids.length || !this.data) {
       this.isolated = null;
     } else {
@@ -276,7 +372,11 @@ export class TechnatomyViewer {
       ids.forEach(walk);
       this.isolated = keep;
     }
+    const now = this.isolated;
+    const same = before === now || (!!before && !!now && before.size === now.size && [...before].every((x) => now.has(x)));
     this.applyMode();
+    // isolar é pedir "mostre só isto": enquadra o que ficou visível (e refaz o corte da peça revelada)
+    if (!same) this.fit();
   }
   setCameraKind(kind: CameraKind) {
     const target = this.controls.target.clone();
@@ -287,38 +387,176 @@ export class TechnatomyViewer {
     this.controls.target.copy(target);
     this.resize();
   }
+  getScene() {
+    return this.data;
+  }
   getCameraKind(): CameraKind {
     return this.camera === this.persp ? "perspective" : "orthographic";
   }
   setView(preset: ViewPreset, immediate = false) {
-    const d = (this.frame.radius / Math.sin((this.persp.fov * DEG) / 2)) * 1.05;
+    // "topo" olha de cima com +X para a direita; os demais mantêm +Z para cima
     const dir =
-      preset === "iso" ? new THREE.Vector3(1, -1, 0.82).normalize() : preset === "front" ? new THREE.Vector3(0, -1, 0.0001) : preset === "top" ? new THREE.Vector3(0.0001, -0.0001, 1) : new THREE.Vector3(1, 0, 0.0001);
-    const to = this.center.clone().addScaledVector(dir, d);
+      preset === "iso" ? new THREE.Vector3(1, -1, 0.82) : preset === "front" ? new THREE.Vector3(0, -1, 0.0001) : preset === "top" ? new THREE.Vector3(0, -0.0001, 1) : new THREE.Vector3(1, 0, 0.0001);
+    this.fit(immediate, dir.normalize());
+  }
+
+  /* ------------------------------------------------------------------ enquadramento */
+  /** Enquadra o que está visível, na pose de explodida alvo, preservando a direção de visada (ou usando `dir`). */
+  fit(immediate = false, dir?: THREE.Vector3) {
+    const box = this.stateBox(this.explodeTarget);
+    if (box.isEmpty()) return;
+    const d = dir ?? this.viewDir();
+    const target = box.getCenter(new THREE.Vector3());
+    const dist = this.fitDistance(box, d, 1.12);
+    const to = target.clone().addScaledVector(d, dist);
+    this.auto = true;
+    this.focusActive = false;
+    this.fitRef.dist = dist;
+    this.fitRef.target.copy(target);
+    // a revelação só sobrevive ao reenquadramento se for da peça selecionada
+    if (this.focusId && this.focusId !== this.selected) this.focusId = null;
+    if (this.focusId) this.reghost(to, this.explodeTarget);
+    else if (this.ghosted.size) {
+      this.ghosted.clear();
+      this.applyMode();
+    }
+    this.flyTo(to, target, immediate);
+  }
+  /**
+   * Voa até o componente mantendo a direção de visada (preserva a orientação espacial) e torna translúcido o que
+   * estiver entre a câmera e ele. Sem isso, focar uma peça interna (um pistão) levava a câmera para dentro do bloco.
+   */
+  focus(id: string) {
+    const dir = this.viewDir();
+    // piso de distância: uma peça minúscula (um resistor numa placa) não pode perder todo o contexto ao redor
+    const whole = this.stateBox(this.explodeTarget);
+    const floor = whole.isEmpty() ? 0 : this.fitDistance(whole, dir, 1) * 0.28;
+    const m = this.measure(id, this.explodeTarget);
+    if (!m) return;
+    this.focusId = id;
+    const to = m.c.clone().addScaledVector(dir, Math.max(this.fitDistance(m.box, dir, 2.3), floor));
+    this.ghosted = this.findOccluders(id, to, m.box);
+    this.applyMode();
+    this.auto = false;
+    this.focusActive = true;
+    this.flyTo(to, m.c);
+  }
+  /** Direção alvo→câmera. Durante um voo vale a do destino, para que voos encadeados não congelem no meio do caminho. */
+  private viewDir(): THREE.Vector3 {
+    const tw = this.camTween;
+    const d = tw ? tw.to.clone().sub(tw.tTo) : this.camera.position.clone().sub(this.controls.target);
+    if (d.lengthSq() < 1e-12) d.set(1, -1, 0.82);
+    return d.normalize();
+  }
+  private flyTo(to: THREE.Vector3, target: THREE.Vector3, immediate = false) {
     if (immediate || this.reducedMotion) {
       this.camera.position.copy(to);
-      this.controls.target.copy(this.center);
+      this.controls.target.copy(target);
       this.camTween = null;
-    } else {
-      this.camTween = { from: this.camera.position.clone(), to, tFrom: this.controls.target.clone(), tTo: this.center.clone(), t: 0, dur: 0.6 };
-    }
-    this.resize();
+      this.resize();
+    } else this.camTween = { from: this.camera.position.clone(), to, tFrom: this.controls.target.clone(), tTo: target.clone(), t: 0, dur: 0.6 };
   }
-  /** voa até o componente selecionado mantendo a direção de visada (preserva orientação espacial) */
-  focus(id: string) {
-    const p = this.parts.get(id);
-    if (!p) return;
-    const box = new THREE.Box3().setFromObject(p.node);
-    if (box.isEmpty()) return;
+  /**
+   * Menor distância, ao longo de `dir`, em que a caixa inteira cabe na área livre do viewport. Projeta os 8 cantos
+   * na base da câmera (direita, cima, profundidade): um canto a profundidade z só cabe se D ≥ z + |y|/tan(fov/2).
+   * É bem mais justo que a esfera envolvente, que desperdiça tela em montagens alongadas.
+   */
+  private fitDistance(box: THREE.Box3, dir: THREE.Vector3, margin: number): number {
+    const w = this.canvas.clientWidth || 1, h = this.canvas.clientHeight || 1;
+    const free = Math.max(h * 0.3, h - this.insets.top - this.insets.bottom);
+    const t = Math.tan((this.persp.fov * DEG) / 2);
+    const tanV = t * (free / h), tanH = t * (w / h);
+    const right = new THREE.Vector3().crossVectors(this.camera.up, dir);
+    if (right.lengthSq() < 1e-12) right.set(1, 0, 0);
+    right.normalize();
+    const up = new THREE.Vector3().crossVectors(dir, right);
     const c = box.getCenter(new THREE.Vector3());
-    const r = Math.max(...box.getSize(new THREE.Vector3()).toArray()) || this.extent * 0.1;
-    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
-    const to = c.clone().addScaledVector(dir, r * 3.2);
-    if (this.reducedMotion) {
-      this.camera.position.copy(to);
-      this.controls.target.copy(c);
-    } else this.camTween = { from: this.camera.position.clone(), to, tFrom: this.controls.target.clone(), tTo: c, t: 0, dur: 0.6 };
+    const v = new THREE.Vector3();
+    let d = 0;
+    for (let i = 0; i < 8; i++) {
+      v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).sub(c);
+      const z = v.dot(dir);
+      d = Math.max(d, z + Math.abs(v.dot(up)) / tanV, z + Math.abs(v.dot(right)) / tanH);
+    }
+    return Math.max(d * margin, 1e-3);
   }
+  /** Aplica a pose de explodida `e` sem animação. O laço de renderização repõe a pose real antes de desenhar. */
+  private applyPose(e: number) {
+    for (const p of this.parts.values()) {
+      p.node.position.copy(p.rest);
+      if (p.explode) p.node.position.addScaledVector(p.explode.offset, stageFactor(e, p.explode.order, this.stages));
+    }
+    this.root.updateMatrixWorld(true);
+  }
+  /** Caixa das peças visíveis na pose de explodida `e`. */
+  private stateBox(e: number): THREE.Box3 {
+    this.applyPose(e);
+    const box = new THREE.Box3();
+    for (const p of this.parts.values()) if (p.mesh && p.mesh.visible) box.expandByObject(p.mesh);
+    return box;
+  }
+  /** Caixa e centro de um componente (com seus descendentes) na pose de explodida `e`. */
+  private measure(id: string, e: number): { c: THREE.Vector3; box: THREE.Box3 } | null {
+    const part = this.parts.get(id);
+    if (!part) return null;
+    this.applyPose(e);
+    const box = new THREE.Box3().setFromObject(part.node);
+    if (box.isEmpty()) return null;
+    return { c: box.getCenter(new THREE.Vector3()), box };
+  }
+  /** Refaz o corte automático da peça revelada, vista de `from`, na pose `e`. */
+  private reghost(from: THREE.Vector3 = this.camera.position, e = this.explodeValue) {
+    if (!this.focusId) return;
+    const m = this.measure(this.focusId, e);
+    if (!m) return;
+    const next = this.findOccluders(this.focusId, from, m.box);
+    if (next.size === this.ghosted.size && [...next].every((x) => this.ghosted.has(x))) return;
+    this.ghosted = next;
+    this.applyMode();
+  }
+  /** Peças atravessadas por raios da câmera até o alvo (centro + 6 pontos internos da caixa), na pose já aplicada. */
+  private findOccluders(id: string, from: THREE.Vector3, box: THREE.Box3): Set<string> {
+    const out = new Set<string>();
+    const meshes: THREE.Object3D[] = [];
+    for (const p of this.parts.values()) if (p.mesh && p.mesh.visible && !p.material?.userData.isEnergy) meshes.push(p.mesh);
+    const c = box.getCenter(new THREE.Vector3());
+    const h = box.getSize(new THREE.Vector3()).multiplyScalar(0.3);
+    const samples = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].map(
+      ([x, y, z]) => new THREE.Vector3(c.x + x! * h.x, c.y + y! * h.y, c.z + z! * h.z),
+    );
+    const ray = new THREE.Raycaster();
+    for (const sample of samples) {
+      const dir = sample.clone().sub(from);
+      const dist = dir.length();
+      if (dist < 1e-6) continue;
+      ray.set(from, dir.normalize());
+      ray.far = dist;
+      for (const hit of ray.intersectObjects(meshes, false)) {
+        const cid = hit.object.userData.componentId as string | undefined;
+        if (!cid) continue;
+        if (cid === id || this.isDescendant(cid, id)) break; // chegou no alvo: o resto está atrás dele
+        out.add(cid);
+      }
+    }
+    return out;
+  }
+  /** Ao pegar a câmera durante um voo, o voo termina no destino: o usuário assume a partir da pose pedida. */
+  private onOrbitStart = () => {
+    const tw = this.camTween;
+    if (!tw) return;
+    this.camera.position.copy(tw.to);
+    this.controls.target.copy(tw.tTo);
+    this.camTween = null;
+  };
+  /** Ao soltar: zoom ou pan encerram o enquadramento automático (girar não); e o corte automático é refeito para o novo ponto de vista. */
+  private onOrbitEnd = () => {
+    if (this.camTween) return;
+    if (this.auto) {
+      const d = this.camera.position.distanceTo(this.controls.target);
+      if (Math.abs(d - this.fitRef.dist) > this.fitRef.dist * 0.02 || this.controls.target.distanceTo(this.fitRef.target) > this.fitRef.dist * 0.01) this.auto = false;
+    }
+    this.reghost();
+  };
   /** posição em pixels do centro de um componente (para rótulos HTML ancorados) */
   screenPosition(id: string): { x: number; y: number; visible: boolean } | null {
     const p = this.parts.get(id);
@@ -342,6 +580,12 @@ export class TechnatomyViewer {
     this.ortho.top = half;
     this.ortho.bottom = -half;
     this.ortho.updateProjectionMatrix();
+    // Janela deslocada dy px para baixo dentro da vista cheia: o conteúdo sobe dy e o alvo cai no centro da área livre.
+    const dy = (this.insetNow.bottom - this.insetNow.top) / 2;
+    for (const cam of [this.persp, this.ortho]) {
+      if (Math.abs(dy) < 0.5) cam.clearViewOffset();
+      else cam.setViewOffset(w, h, 0, dy, w, h);
+    }
   }
   snapshot(): string {
     this.renderer.render(this.scene, this.camera);
@@ -353,6 +597,8 @@ export class TechnatomyViewer {
     this.canvas.removeEventListener("pointermove", this.onPointerMove);
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
     this.canvas.removeEventListener("pointerup", this.onPointerUp);
+    this.controls.removeEventListener("start", this.onOrbitStart);
+    this.controls.removeEventListener("end", this.onOrbitEnd);
     this.controls.dispose();
     this.clear();
     this.renderer.dispose();
@@ -369,9 +615,14 @@ export class TechnatomyViewer {
       m.wireframe = this.mode === "wireframe";
       const baseOpacity = m.userData.baseOpacity ?? (m.userData.baseOpacity = m.opacity);
       const baseTransparent = m.userData.baseTransparent ?? (m.userData.baseTransparent = m.transparent);
+      const ghost = this.ghosted.has(p.id);
       if (this.mode === "xray") {
         m.transparent = true;
         m.opacity = 0.16;
+        m.depthWrite = false;
+      } else if (ghost) {
+        m.transparent = true;
+        m.opacity = 0.07;
         m.depthWrite = false;
       } else {
         m.transparent = baseTransparent;
@@ -380,7 +631,16 @@ export class TechnatomyViewer {
       }
       m.flatShading = this.mode === "technical";
       m.needsUpdate = true;
-      if (p.edges) p.edges.visible = this.mode === "xray" || this.mode === "technical";
+      if (p.edges) {
+        p.edges.visible = this.mode === "xray" || this.mode === "technical" || ghost;
+        (p.edges.material as THREE.LineBasicMaterial).opacity = ghost && this.mode !== "xray" ? 0.32 : 0.85;
+      }
+    }
+    if (this.grid) this.grid.visible = this.gridOn && this.mode !== "wireframe";
+    const key = [...this.ghosted].sort().join("|");
+    if (key !== this.ghostKey) {
+      this.ghostKey = key;
+      this.events.onGhost?.([...this.ghosted]);
     }
     this.scene.background = new THREE.Color(this.mode === "technical" ? "#0b1622" : "#0a0e14");
     this.applyHighlight();
@@ -398,7 +658,7 @@ export class TechnatomyViewer {
       }
       if (this.selected && !isSel && this.mode !== "xray") {
         // atenua o restante, mantendo contexto (foco + contexto)
-        m.color.copy(p.baseColor).multiplyScalar(0.45);
+        m.color.copy(p.baseColor).multiplyScalar(0.72);
       } else m.color.copy(p.baseColor);
       if (p.edges) (p.edges.material as THREE.LineBasicMaterial).color.set(isSel ? "#ffffff" : ACCENT);
     }
@@ -419,7 +679,7 @@ export class TechnatomyViewer {
     this.pointer.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const meshes: THREE.Object3D[] = [];
-    for (const p of this.parts.values()) if (p.mesh && p.mesh.visible) meshes.push(p.mesh);
+    for (const p of this.parts.values()) if (p.mesh && p.mesh.visible && !this.ghosted.has(p.id)) meshes.push(p.mesh);
     const hits = this.raycaster.intersectObjects(meshes, false);
     for (const h of hits) {
       if (this.section.enabled && this.clipPlane.distanceToPoint(h.point) < 0) continue;
@@ -510,8 +770,20 @@ export class TechnatomyViewer {
       if (this.camera === this.ortho) this.resize();
     }
     this.controls.update();
+    // faixas cobertas por painéis: o deslocamento da projeção acompanha o voo da câmera, sem salto
+    const di = Math.abs(this.insets.top - this.insetNow.top) + Math.abs(this.insets.bottom - this.insetNow.bottom);
+    if (di > 0) {
+      const ki = di < 0.5 || this.reducedMotion ? 1 : k;
+      this.insetNow.top += (this.insets.top - this.insetNow.top) * ki;
+      this.insetNow.bottom += (this.insets.bottom - this.insetNow.bottom) * ki;
+      this.resize();
+    }
     const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
-    if (this.renderer.domElement.width !== Math.floor(w * this.renderer.getPixelRatio())) this.resize();
+    if (w !== this.lastSize.w || h !== this.lastSize.h) {
+      this.lastSize = { w, h };
+      this.resize();
+      if (this.auto && !this.camTween) this.fit(true); // a proporção mudou: o que cabia pode não caber mais
+    }
     this.renderer.render(this.scene, this.camera);
 
     this.fpsAcc.frames++;
@@ -522,6 +794,5 @@ export class TechnatomyViewer {
       this.fpsAcc.time = 0;
     }
     this.events.onFrame?.({ fps: this.fpsAcc.fps, phase: this.phase, explode: this.explodeValue });
-    void h;
   };
 }

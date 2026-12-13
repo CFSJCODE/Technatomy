@@ -1,0 +1,4 @@
+@import "tailwindcss";
+/* Tokens provisórios — o design system definitivo vem do protótipo Figma (docs/design/DESIGN_TOKENS.md). */
+:root { color-scheme: dark; --bg: #0a0e14; --fg: #e9f1f5; --accent: #2dd4bf; }
+html, body { background: var(--bg); color: var(--fg); }

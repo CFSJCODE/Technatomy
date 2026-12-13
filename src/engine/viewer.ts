@@ -7,6 +7,7 @@
  */
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { TechnatomyScene } from "@/scene/schema";
 import { evaluateAnimation, type MotionDelta } from "@/scene/kinematics";
 import { sceneBox } from "@/scene/geometry-bounds";
@@ -54,6 +55,8 @@ export class TechnatomyViewer {
   private stages = 1;
   private extent = 100;
   private center = new THREE.Vector3();
+  /** esfera que enquadra a cena montada E explodida */
+  private frame = new THREE.Sphere(new THREE.Vector3(), 100);
   private raf = 0;
   private lastT = 0;
   private fpsAcc = { frames: 0, time: 0, fps: 0 };
@@ -108,6 +111,11 @@ export class TechnatomyViewer {
     rim.position.set(-2, 1.5, 1);
     this.scene.add(rim);
     this.scene.add(this.root);
+    // mapa de ambiente neutro: metais PBR precisam de algo para refletir
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.55;
+    pmrem.dispose();
 
     canvas.addEventListener("pointermove", this.onPointerMove);
     canvas.addEventListener("pointerdown", this.onPointerDown);
@@ -174,6 +182,15 @@ export class TechnatomyViewer {
     this.animationId = scene.animations[0]?.id ?? null;
     this.explodeValue = this.explodeTarget = 0;
     this.phase = 0;
+    // enquadramento: pose montada ∪ pose totalmente explodida
+    this.root.updateMatrixWorld(true);
+    const fb = new THREE.Box3().setFromObject(this.root);
+    for (const p of this.parts.values()) if (p.explode) p.node.position.copy(p.rest).add(p.explode.offset);
+    this.root.updateMatrixWorld(true);
+    fb.union(new THREE.Box3().setFromObject(this.root));
+    for (const p of this.parts.values()) p.node.position.copy(p.rest);
+    fb.getBoundingSphere(this.frame);
+    this.center.copy(this.frame.center);
     this.applyMode();
     this.applySection();
     this.setView("iso", true);
@@ -274,7 +291,7 @@ export class TechnatomyViewer {
     return this.camera === this.persp ? "perspective" : "orthographic";
   }
   setView(preset: ViewPreset, immediate = false) {
-    const d = this.extent * 2.4;
+    const d = (this.frame.radius / Math.sin((this.persp.fov * DEG) / 2)) * 1.05;
     const dir =
       preset === "iso" ? new THREE.Vector3(1, -1, 0.82).normalize() : preset === "front" ? new THREE.Vector3(0, -1, 0.0001) : preset === "top" ? new THREE.Vector3(0.0001, -0.0001, 1) : new THREE.Vector3(1, 0, 0.0001);
     const to = this.center.clone().addScaledVector(dir, d);

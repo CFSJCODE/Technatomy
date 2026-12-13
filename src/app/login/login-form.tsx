@@ -16,7 +16,7 @@ export function LoginForm({ next }: { next: string }) {
   }
   const field = "mt-1 w-full rounded-[6px] border border-[var(--tn-border-input)] bg-[var(--tn-surface-2)] px-3 py-2";
   return (
-    <form onSubmit={onSubmit} className="mt-8 space-y-4">
+    <form method="post" onSubmit={onSubmit} className="mt-8 space-y-4">
       <label className="block">E-mail<input name="email" type="email" required autoComplete="username" className={field} /></label>
       <label className="block">Senha<input name="password" type="password" required autoComplete="current-password" className={field} /></label>
       {error && <p role="alert" className="text-[var(--tn-danger)]">⚠ {error}</p>}

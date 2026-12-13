@@ -98,7 +98,7 @@ export function CredentialsPanel({ credentials, canManage }: { credentials: Cred
         <section aria-labelledby="new">
           <h2 id="new" className="text-lg font-semibold">{active ? "Substituir a chave" : "Cadastrar a chave"}</h2>
           <p className="mt-1 text-sm text-[var(--tn-text-muted)]">Crie a chave em console.anthropic.com → API Keys. Ao salvar, a chave anterior é revogada.</p>
-          <form onSubmit={onSave} className="mt-4 space-y-4" autoComplete="off">
+          <form method="post" onSubmit={onSave} className="mt-4 space-y-4" autoComplete="off">
             <label className="block">Nome<input name="label" defaultValue="Chave principal" maxLength={80} className={field} /></label>
             <label className="block">Chave da API (sk-ant-…)<input name="apiKey" type="password" required minLength={20} spellCheck={false} autoComplete="off" className={`${field} font-mono`} /></label>
             <label className="block">Sua senha do Technatomy (confirmação)<input name="password" type="password" required autoComplete="current-password" className={field} /></label>

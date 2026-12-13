@@ -33,7 +33,9 @@ testes de navegador no repositório.
   tabelas com Row Level Security forçada. O backend conecta com um papel sem `BYPASSRLS` e cada requisição
   roda numa transação que carrega o usuário e o papel.
 - **A chave da Anthropic fica só no servidor.** Ela é cadastrada no Control Center, guardada criptografada
-  (AES-256-GCM, com uma chave mestra que vem do ambiente) e nunca volta inteira para o navegador.
+  (AES-256-GCM, com uma chave mestra que vem do ambiente) e nunca volta inteira para o navegador. Os
+  formulários que pedem senha ou chave declaram `method="post"`: se forem enviados antes de a página ficar
+  interativa, os campos vão no corpo da requisição, e não no endereço.
 
 ## Rodar localmente
 

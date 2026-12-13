@@ -32,7 +32,7 @@ export function SetupForm() {
 
   const field = "mt-1 w-full rounded-[6px] border border-[var(--tn-border-input)] bg-[var(--tn-surface-2)] px-3 py-2";
   return (
-    <form onSubmit={onSubmit} className="mt-8 space-y-4" noValidate={false}>
+    <form method="post" onSubmit={onSubmit} className="mt-8 space-y-4" noValidate={false}>
       <label className="block">Nome<input name="displayName" required maxLength={80} autoComplete="name" className={field} /></label>
       <label className="block">E-mail<input name="email" type="email" required autoComplete="username" className={field} /></label>
       <label className="block">Senha (mínimo 12 caracteres)<input name="password" type="password" required minLength={12} autoComplete="new-password" className={field} /></label>

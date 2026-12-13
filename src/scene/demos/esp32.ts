@@ -8,6 +8,13 @@ import type { TechnatomySceneInput } from "../schema";
 const PITCH = 2.54;
 const pins = Array.from({ length: 19 }, (_, i) => [(i - 9) * PITCH, 0, 0] as [number, number, number]);
 const TOP = 1.6;
+// ── Detalhe de aparência (ilustrativo): componentes passivos SMD, ilhas castelladas, serigrafia e fenda do conector ──
+type V3 = [number, number, number];
+const at = (list: [number, number][]) => list.map(([x, y]) => [x, y, 0] as V3);
+const capPositions = at([[-19.4, -4.9], [-8.8, -5.2], [-17.8, 9.6], [-9.5, 8.4], [-14, 10.4], [-2.6, -3.8], [-2.6, -0.6], [-2.6, 2.6], [-2.6, 8], [-2.6, -8.6], [-23.8, 5.6], [-23.8, -5.6]]);
+const resistorPositions = at([[-10.4, -9.8], [-5.2, -9.8], [-14.4, -9.8], [-19.5, 3.4], [-19.5, 0.2]]);
+const castellationPositions = [-1, 1].flatMap((side) => Array.from({ length: 14 }, (_, k) => [2.4 + 1.27 * k, side * 9.2, 0] as V3));
+
 
 export const esp32Scene: TechnatomySceneInput = {
   tsf: "0.1",
@@ -54,6 +61,12 @@ export const esp32Scene: TechnatomySceneInput = {
     { id: "btn-en", name: "Botão EN (reset)", parent: "board", category: "control", function: "Reinicia o ESP32 (pino CHIP_PU).", geometry: { kind: "box", size: [4, 3, 1.8] }, position: [-21.5, 9.5, TOP + 0.9], material: "plastic", color: "#2b3038", confidence: 0.7, inferred: false },
     { id: "btn-boot", name: "Botão BOOT (GPIO0)", parent: "board", category: "control", function: "Mantido pressionado no reset, entra no modo de gravação.", geometry: { kind: "box", size: [4, 3, 1.8] }, position: [-21.5, -9.5, TOP + 0.9], material: "plastic", color: "#2b3038", confidence: 0.7, inferred: false },
     { id: "led", name: "LED de alimentação", parent: "board", category: "electronic", function: "Indica presença de 3,3 V.", geometry: { kind: "box", size: [1.6, 0.8, 0.6] }, position: [-8, -9.8, TOP + 0.3], material: "energy", color: "#ff4b4b", confidence: 0.6, inferred: true },
+    { id: "caps-smd", name: "Capacitores cerâmicos SMD", parent: "pcb", category: "electronic", function: "Desacoplam a alimentação junto ao regulador, à ponte USB-UART e ao módulo.", geometry: { kind: "box", size: [2, 1.25, 0.95], bevel: 0.12 }, position: [0, 0, 1.275], instances: capPositions, material: "ceramic", color: "#b8956a", explode: { distance: 0 }, confidence: 0.3, inferred: true },
+    { id: "resistors-smd", name: "Resistores SMD", parent: "pcb", category: "electronic", function: "Limitam a corrente do LED e polarizam as linhas de reset e gravação.", geometry: { kind: "box", size: [2, 1.25, 0.55], bevel: 0.08 }, position: [0, 0, 1.075], instances: resistorPositions, material: "ceramic", color: "#17171b", explode: { distance: 0 }, confidence: 0.3, inferred: true },
+    { id: "castellations", name: "Ilhas castelladas do módulo", parent: "pcb", category: "electrical", function: "Ilhas de solda que ligam o módulo à placa base.", geometry: { kind: "box", size: [0.8, 1.3, 0.05] }, position: [0, 0, 0.83], instances: castellationPositions, material: "brass", color: "#d9b44a", explode: { distance: 0 }, confidence: 0.3, inferred: true },
+    { id: "silk-module", name: "Serigrafia do módulo", parent: "pcb", category: "structure", function: "Contorno impresso que indica onde o módulo é soldado.", geometry: { kind: "box", size: [27.5, 0.25, 0.03] }, position: [13.4, 0, 0.815], instances: [[0, 10.3, 0], [0, -10.3, 0]], material: "generic", color: "#e8ece9", explode: { distance: 0 }, confidence: 0.3, inferred: true },
+    { id: "silk-edge", name: "Serigrafia da borda do módulo", parent: "pcb", category: "structure", function: "Marca o limite esquerdo do módulo.", geometry: { kind: "box", size: [0.25, 20.6, 0.03] }, position: [-0.5, 0, 0.815], material: "generic", color: "#e8ece9", explode: { distance: 0 }, confidence: 0.3, inferred: true },
+    { id: "usb-slot", name: "Abertura do conector USB", parent: "usb", category: "electrical", function: "Fenda onde entra o plugue micro-USB.", geometry: { kind: "box", size: [0.3, 6.2, 1] }, position: [-2.9, 0, 0], material: "generic", color: "#07090c", explode: { distance: 0 }, confidence: 0.35, inferred: true },
     ...[-1, 1].flatMap((s) => [
       { id: `header-${s < 0 ? "left" : "right"}`, name: `Barra de pinos ${s < 0 ? "J2" : "J3"} (19 pinos)`, parent: "board", category: "structure" as const, function: "Expõe GPIOs, alimentação e GND em passo de 2,54 mm.", geometry: { kind: "box" as const, size: [48.3, 2.5, 2.5] as [number, number, number] }, position: [0, s * 12.7, -1.25] as [number, number, number], material: "plastic" as const, color: "#15181d", explode: { direction: [0, 0, -1] as [number, number, number], distance: 14, order: 1 }, confidence: 0.75, inferred: false },
       { id: `pins-${s < 0 ? "left" : "right"}`, name: `Pinos ${s < 0 ? "J2" : "J3"}`, parent: `header-${s < 0 ? "left" : "right"}`, category: "electrical" as const, function: "Contatos dourados de 0,64 mm.", geometry: { kind: "box" as const, size: [0.64, 0.64, 11.5] as [number, number, number] }, position: [0, 0, -1.5] as [number, number, number], instances: pins, material: "brass" as const, color: "#d4a84a", confidence: 0.75, inferred: false },
@@ -106,7 +119,7 @@ export const esp32Scene: TechnatomySceneInput = {
     { id: "ref-ams1117", title: "Advanced Monolithic Systems, AMS1117 Datasheet", kind: "datasheet" },
     { id: "ref-usb", title: "USB 2.0 Specification (VBUS nominal 5 V)", kind: "standard" },
   ],
-  assumptions: ["Layout aproximado do formato DevKitC; posições de componentes passivos não representadas.", "Ponte USB-UART CP2102 (algumas placas usam CH340)."],
+  assumptions: ["Layout aproximado do formato DevKitC; posições de componentes passivos apenas ilustrativas.", "Ponte USB-UART CP2102 (algumas placas usam CH340)."],
   uncertainties: ["Posição exata de trilhas e componentes varia entre fabricantes de placas compatíveis."],
-  limitations: ["Resistores, capacitores e diodos omitidos.", "O fluxo de energia é ilustrativo; não há simulação elétrica (SPICE)."],
+  limitations: ["Capacitores, resistores, ilhas castelladas e serigrafia são ilustrativos (posição e valores não correspondem a um esquemático); demais passivos e diodos omitidos.", "O fluxo de energia é ilustrativo; não há simulação elétrica (SPICE)."],
 };

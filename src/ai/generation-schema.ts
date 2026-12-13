@@ -27,7 +27,7 @@ const Axis = z.enum(["x", "y", "z"]);
 const Geometry = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }),
   z.object({ kind: z.literal("box"), size: V3.describe("dimensões totais em mm"), bevel: z.number().describe("raio do chanfro em mm; 0 = sem chanfro") }),
-  z.object({ kind: z.literal("cylinder"), radius: z.number(), height: z.number(), axis: Axis }),
+  z.object({ kind: z.literal("cylinder"), radius: z.number(), height: z.number(), axis: Axis, segments: z.number().int().describe("número de faces; 0 = cilindro liso; 6 = sextavado (parafusos e porcas)") }),
   z.object({ kind: z.literal("tube"), outerRadius: z.number(), innerRadius: z.number(), height: z.number(), axis: Axis }),
   z.object({ kind: z.literal("cone"), radiusBottom: z.number(), radiusTop: z.number(), height: z.number(), axis: Axis }),
   z.object({ kind: z.literal("sphere"), radius: z.number() }),
@@ -122,7 +122,7 @@ export type GeneratedGeometry = GeneratedScene["components"][number]["geometry"]
 export const OUTPUT_CONVENTIONS = `FORMATO DE SAÍDA (vale sobre qualquer menção a "null" nas instruções acima)
 O schema não tem campos nulos nem opcionais: todo campo é preenchido. Quando um valor não se aplica, use o marcador:
 - parent "" somente na raiz; geometry {"kind":"none"} em montagens sem geometria própria.
-- color "" para usar a cor do material; instances [] em peça única; box.bevel 0 sem chanfro.
+- color "" para usar a cor do material; instances [] em peça única; box.bevel 0 sem chanfro; cylinder.segments 0 para cilindro liso.
 - explode.direction 0,0,0 para direção automática (radial); explode.distance -1 para afastamento automático
   (0 significa que a peça não se separa); explode.order -1 para ordem automática.
 - unit, referenceId, label, url e note: "" quando não houver.

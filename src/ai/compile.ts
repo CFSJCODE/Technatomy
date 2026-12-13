@@ -156,6 +156,11 @@ function toGeometry(g: Exclude<GeneratedGeometry, { kind: "none" }>) {
     case "lathe": return { kind: "lathe" as const, axis: g.axis, profile: g.profile.slice(0, 256).map((p) => [Math.max(0, p.r), p.z] as [number, number]) };
     case "extrude": return { kind: "extrude" as const, axis: g.axis, depth: g.depth, points: g.points.slice(0, 512).map((p) => [p.u, p.v] as [number, number]) };
     case "gear": return { ...g, teeth: Math.round(g.teeth), bore: Math.max(0, g.bore) };
+    case "cylinder": {
+      const { segments, ...rest } = g;
+      // 0 é o marcador de "liso"; abaixo do mínimo do formato não é uma escolha válida; acima, limita em vez de descartar
+      return Number.isFinite(segments) && segments >= 6 ? { ...rest, segments: Math.min(128, Math.round(segments)) } : rest;
+    }
     default: return g;
   }
 }
@@ -173,7 +178,7 @@ export function decompileScene(s: import("@/scene/schema").TechnatomyScene): Gen
         : c.geometry.kind === "box" ? { kind: "box", size: o(c.geometry.size), bevel: c.geometry.bevel ?? 0 }
         : c.geometry.kind === "lathe" ? { kind: "lathe", axis: c.geometry.axis, profile: c.geometry.profile.map(([r, z]) => ({ r, z })) }
         : c.geometry.kind === "extrude" ? { kind: "extrude", axis: c.geometry.axis, depth: c.geometry.depth, points: c.geometry.points.map(([u, v]) => ({ u, v })) }
-        : c.geometry.kind === "cylinder" ? { kind: "cylinder", radius: c.geometry.radius, height: c.geometry.height, axis: c.geometry.axis }
+        : c.geometry.kind === "cylinder" ? { kind: "cylinder", radius: c.geometry.radius, height: c.geometry.height, axis: c.geometry.axis, segments: c.geometry.segments ?? 0 }
         : c.geometry,
       position: o(c.position), rotation: o(c.rotation), material: c.material, color: c.color ?? "",
       instances: (c.instances ?? []).map(o),

@@ -57,6 +57,24 @@ describe("compilador TSF-G → TSF", () => {
     expect(validateScene(scene).issues.filter((i) => i.severity === "error")).toEqual([]);
   });
 
+  it("o número de faces do cilindro (parafuso sextavado) sobrevive; 0 é o marcador de cilindro liso", () => {
+    const g = decompileScene(parseSceneOrThrow(bldcScene));
+    type P = (typeof g.components)[number];
+    const [, a, b, c, d] = g.components as [P, P, P, P, P];
+    const cyl = (segments: number) => ({ kind: "cylinder" as const, radius: 5, height: 8, axis: "z" as const, segments });
+    a.geometry = cyl(6);
+    b.geometry = cyl(0);
+    c.geometry = cyl(3);      // abaixo do mínimo do formato: não é uma escolha válida, vira cilindro liso
+    d.geometry = cyl(500);    // acima do máximo: limitado, nunca descartado
+    const { scene } = compileGenerated(g, "x");
+    const by = (id: string) => scene.components.find((p) => p.id === id)!.geometry;
+    expect(by(a.id)).toEqual({ kind: "cylinder", radius: 5, height: 8, axis: "z", segments: 6 });
+    expect(by(b.id)).toEqual({ kind: "cylinder", radius: 5, height: 8, axis: "z" });
+    expect(by(c.id)).toEqual({ kind: "cylinder", radius: 5, height: 8, axis: "z" });
+    expect(by(d.id)).toEqual({ kind: "cylinder", radius: 5, height: 8, axis: "z", segments: 128 });
+    expect(validateScene(scene).issues.filter((i) => i.severity === "error")).toEqual([]);
+  });
+
   it("um pai inexistente vira raiz e é contado como referência descartada", () => {
     const g = decompileScene(parseSceneOrThrow(bldcScene));
     g.components[3]!.parent = "nao-existe";

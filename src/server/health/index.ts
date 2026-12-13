@@ -34,7 +34,7 @@ export async function runHealthChecks(): Promise<Check[]> {
     checks.push({ id: "schema", label: "Esquema e RLS", ok: r.tables >= 20 && r.forced >= 10,
       detail: `${r.tables} tabelas, ${r.forced} com RLS forçada; ${r.demos} demos públicas.` });
     checks.push({ id: "admin", label: "Administrador inicial", ok: r.admins > 0,
-      detail: r.admins > 0 ? `${r.admins} super administrador(es).` : "Nenhum: rode npm run admin:create." });
+      detail: r.admins > 0 ? `${r.admins} super administrador(es).` : "Nenhum: abra /setup para criar." });
     checks.push({ id: "ai_key", label: "Chave da Anthropic", ok: r.cred === "valid",
       detail: r.cred ? `Cadastrada, status: ${r.cred}.` : "Não cadastrada (cadastre em /admin)." });
   } catch (e) {

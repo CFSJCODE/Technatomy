@@ -16,7 +16,7 @@ export const SKILL_SEED = [
 ] as const;
 
 export const PROFILE_SEED = [
-  { id: "quick", name: "Rápido", description: "Esboço conceitual em poucos segundos; menos peças.", model: "claude-sonnet-5-5", effort: "low", max_tokens: 16000 },
+  { id: "quick", name: "Rápido", description: "Esboço conceitual, com menos peças e menos detalhe. É o perfil mais leve.", model: "claude-sonnet-5-5", effort: "low", max_tokens: 16000 },
   { id: "balanced", name: "Equilibrado", description: "Padrão: boa decomposição técnica com custo moderado.", model: "claude-opus-5-5", effort: "medium", max_tokens: 32000 },
   { id: "engineering", name: "Engenharia detalhada", description: "Mais peças, specs e cinemática cuidadosa. Mais lento e caro.", model: "claude-opus-5-5", effort: "high", max_tokens: 64000 },
 ] as const;

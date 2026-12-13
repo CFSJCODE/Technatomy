@@ -3,9 +3,10 @@
  *  - normaliza e deduplica ids, reescrevendo todas as referências;
  *  - descarta referências pendentes (o validador ainda as reportaria) e valores não finitos;
  *  - impõe limites de cardinalidade (o schema da API não os carrega);
+ *  - traduz os valores marcadores do TSF-G ("", [], {kind:"none"}, -1) em ausência no TSF;
  *  - marca toda peça como inferred=true (gerada por IA).
  */
-import type { GeneratedScene } from "./generation-schema";
+import type { GeneratedGeometry, GeneratedScene } from "./generation-schema";
 import { TSF_VERSION, type Motion, type TechnatomySceneInput, type Vec3 } from "@/scene/schema";
 
 const LIMITS = { components: 600, instances: 512, specs: 40, motions: 400, animations: 16, connections: 1000, refs: 60, notes: 40 };
@@ -46,16 +47,17 @@ export function compileGenerated(g: GeneratedScene, sceneId: string): { scene: T
     refIds.set(r.id, id);
     return { id, title: clip(r.title, 300), kind: r.kind, ...(r.url && /^https?:\/\//.test(r.url) ? { url: r.url.slice(0, 500) } : {}), ...(r.note ? { note: clip(r.note, 300) } : {}) };
   });
-  const cid = (raw: string | null | undefined) => {
-    if (raw == null) return undefined;
+  const cid = (raw: string) => {
     const m = idMap.get(raw);
     if (!m) report.droppedRefs++;
     return m;
   };
 
   const components = comps.map((c) => {
-    const geometry = c.geometry ? toGeometry(c.geometry) : undefined;
-    const parent = c.parent == null ? null : cid(c.parent) ?? null;
+    const geometry = c.geometry.kind === "none" ? undefined : toGeometry(c.geometry);
+    // "" é a raiz; um pai que não existe também vira raiz, mas conta como referência descartada
+    const parent = c.parent ? cid(c.parent) ?? null : null;
+    const explode = toExplode(c.explode);
     return {
       id: idMap.get(c.id)!,
       name: clip(c.name || c.id, 120),
@@ -67,14 +69,8 @@ export function compileGenerated(g: GeneratedScene, sceneId: string): { scene: T
       rotation: v3(c.rotation),
       material: c.material,
       ...(c.color && /^#[0-9a-fA-F]{6}$/.test(c.color) ? { color: c.color } : {}),
-      ...(c.instances?.length ? { instances: take(c.instances, LIMITS.instances, `instâncias de ${c.id}`).map((p) => v3(p)) } : {}),
-      ...(c.explode ? {
-        explode: {
-          ...(c.explode.direction ? { direction: v3(c.explode.direction, [0, 0, 1]) } : {}),
-          ...(c.explode.distance != null && c.explode.distance >= 0 ? { distance: c.explode.distance } : {}),
-          ...(c.explode.order != null ? { order: Math.max(0, Math.min(100, Math.round(c.explode.order))) } : {}),
-        },
-      } : {}),
+      ...(c.instances.length ? { instances: take(c.instances, LIMITS.instances, `instâncias de ${c.id}`).map((p) => v3(p)) } : {}),
+      ...(explode ? { explode } : {}),
       specs: take(c.specs, LIMITS.specs, `specs de ${c.id}`).map((s) => {
         const referenceId = s.referenceId ? refIds.get(s.referenceId) : undefined;
         if (s.referenceId && !referenceId) report.droppedRefs++;
@@ -143,9 +139,20 @@ export function compileGenerated(g: GeneratedScene, sceneId: string): { scene: T
   };
 }
 
-function toGeometry(g: NonNullable<GeneratedScene["components"][number]["geometry"]>) {
+/** Marcadores de "automático": direção nula, distância ou ordem negativas. Tudo automático = sem bloco explode. */
+function toExplode(e: GeneratedScene["components"][number]["explode"]) {
+  const direction = v3(e.direction);
+  const out = {
+    ...(direction.some((n) => n !== 0) ? { direction } : {}),
+    ...(Number.isFinite(e.distance) && e.distance >= 0 ? { distance: e.distance } : {}),
+    ...(Number.isFinite(e.order) && e.order >= 0 ? { order: Math.min(100, Math.round(e.order)) } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+
+function toGeometry(g: Exclude<GeneratedGeometry, { kind: "none" }>) {
   switch (g.kind) {
-    case "box": return { kind: "box" as const, size: v3(g.size, [10, 10, 10]), ...(g.bevel && g.bevel > 0 ? { bevel: g.bevel } : {}) };
+    case "box": return { kind: "box" as const, size: v3(g.size, [10, 10, 10]), ...(g.bevel > 0 ? { bevel: g.bevel } : {}) };
     case "lathe": return { kind: "lathe" as const, axis: g.axis, profile: g.profile.slice(0, 256).map((p) => [Math.max(0, p.r), p.z] as [number, number]) };
     case "extrude": return { kind: "extrude" as const, axis: g.axis, depth: g.depth, points: g.points.slice(0, 512).map((p) => [p.u, p.v] as [number, number]) };
     case "gear": return { ...g, teeth: Math.round(g.teeth), bore: Math.max(0, g.bore) };
@@ -153,32 +160,33 @@ function toGeometry(g: NonNullable<GeneratedScene["components"][number]["geometr
   }
 }
 
-/** Caminho inverso (TSF → TSF-G) para dar à IA a cena atual num refinamento incremental. */
+/** Caminho inverso (TSF → TSF-G) para dar à IA a cena atual num refinamento incremental. A ausência volta a ser marcador. */
 export function decompileScene(s: import("@/scene/schema").TechnatomyScene): GeneratedScene {
   const o = (v: Vec3) => ({ x: v[0], y: v[1], z: v[2] });
   return {
     title: s.title, summary: s.summary, domain: s.domain, representation: s.representation,
+    // mesma ordem do schema de saída: o modelo lê a cena atual na ordem em que vai reescrevê-la
+    references: s.references.map((r) => ({ id: r.id, title: r.title, kind: r.kind, url: r.url ?? "", note: r.note ?? "" })),
     components: s.components.map((c) => ({
-      id: c.id, name: c.name, parent: c.parent, category: c.category, function: c.function,
-      geometry: !c.geometry ? null
-        : c.geometry.kind === "box" ? { kind: "box", size: o(c.geometry.size), ...(c.geometry.bevel ? { bevel: c.geometry.bevel } : {}) }
+      id: c.id, name: c.name, parent: c.parent ?? "", category: c.category, function: c.function,
+      geometry: !c.geometry ? { kind: "none" }
+        : c.geometry.kind === "box" ? { kind: "box", size: o(c.geometry.size), bevel: c.geometry.bevel ?? 0 }
         : c.geometry.kind === "lathe" ? { kind: "lathe", axis: c.geometry.axis, profile: c.geometry.profile.map(([r, z]) => ({ r, z })) }
         : c.geometry.kind === "extrude" ? { kind: "extrude", axis: c.geometry.axis, depth: c.geometry.depth, points: c.geometry.points.map(([u, v]) => ({ u, v })) }
         : c.geometry.kind === "cylinder" ? { kind: "cylinder", radius: c.geometry.radius, height: c.geometry.height, axis: c.geometry.axis }
         : c.geometry,
-      position: o(c.position), rotation: o(c.rotation), material: c.material, color: c.color ?? null,
-      instances: c.instances ? c.instances.map(o) : null,
-      explode: c.explode ? { direction: c.explode.direction ? o(c.explode.direction) : null, distance: c.explode.distance ?? null, order: c.explode.order ?? null } : null,
-      specs: c.specs.map((sp) => ({ key: sp.key, value: sp.value, unit: sp.unit ?? null, nature: sp.nature, referenceId: sp.referenceId ?? null })),
+      position: o(c.position), rotation: o(c.rotation), material: c.material, color: c.color ?? "",
+      instances: (c.instances ?? []).map(o),
+      explode: { direction: o(c.explode?.direction ?? [0, 0, 0]), distance: c.explode?.distance ?? -1, order: c.explode?.order ?? -1 },
+      specs: c.specs.map((sp) => ({ key: sp.key, value: sp.value, unit: sp.unit ?? "", nature: sp.nature, referenceId: sp.referenceId ?? "" })),
       confidence: c.confidence,
     })),
-    connections: s.connections.map((k) => ({ from: k.from, to: k.to, kind: k.kind, label: k.label ?? null })),
+    connections: s.connections.map((k) => ({ from: k.from, to: k.to, kind: k.kind, label: k.label ?? "" })),
     animations: s.animations.map((a) => ({
       id: a.id, name: a.name, cycleSeconds: a.cycleSeconds, description: a.description,
       motions: a.motions.map((m) => (m.type === "rotate" ? { type: m.type, component: m.component, axis: m.axis, turnsPerCycle: m.turnsPerCycle, phaseDeg: m.phaseDeg } : m)),
     })),
     sequences: s.sequences.map((q) => ({ id: q.id, name: q.name, steps: q.steps })),
-    references: s.references.map((r) => ({ id: r.id, title: r.title, kind: r.kind, url: r.url ?? null, note: r.note ?? null })),
     assumptions: s.assumptions, uncertainties: s.uncertainties, limitations: s.limitations,
   };
 }

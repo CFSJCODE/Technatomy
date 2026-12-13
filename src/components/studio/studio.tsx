@@ -16,6 +16,7 @@ import type { TechnatomyScene, Component } from "@/scene/schema";
 import { parseSceneOrThrow } from "@/scene/validate";
 import { CATEGORY_LABEL, DOMAIN_LABEL, NATURE_LABEL, REPRESENTATION_LABEL } from "@/lib/catalog";
 import { api } from "@/components/api";
+import type { GenerationOptions } from "@/server/ai/options";
 import { ProjectPanel } from "./project-panel";
 
 export interface StudioProps {
@@ -23,6 +24,8 @@ export interface StudioProps {
   project?: { id: string; title: string; mine: boolean } | null;
   canGenerate: boolean;
   signedIn: boolean;
+  /** Perfis de geração e limite de tempo do ambiente; só vem para quem pode gerar neste projeto. */
+  generation?: GenerationOptions | null;
   focusId?: string | null;
 }
 
@@ -39,7 +42,7 @@ const VIEWS: { id: ViewPreset; label: string }[] = [
   { id: "iso", label: "Iso" }, { id: "front", label: "Frente" }, { id: "top", label: "Topo" }, { id: "right", label: "Direita" },
 ];
 
-export function Studio({ scene: initialScene, project, canGenerate, signedIn, focusId }: StudioProps) {
+export function Studio({ scene: initialScene, project, canGenerate, signedIn, generation, focusId }: StudioProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewerRef = useRef<TechnatomyViewer | null>(null);
   const [scene, setScene] = useState<TechnatomyScene | null>(initialScene);
@@ -244,7 +247,7 @@ export function Studio({ scene: initialScene, project, canGenerate, signedIn, fo
             <div className="tn-glass max-w-sm rounded-[10px] border border-[var(--tn-border)] p-6 text-center">
               <Sparkles className="mx-auto text-[var(--tn-accent)]" />
               <p className="mt-3 font-semibold">Projeto sem cena ainda</p>
-              <p className="mt-1 text-sm text-[var(--tn-text-muted)]">Descreva o objeto no Assistente de IA, à direita. A cena gerada é validada pelo schema TSF antes de aparecer aqui.</p>
+              <p className="mt-1 text-sm text-[var(--tn-text-muted)]">Descreva o objeto na aba Assistente. A cena gerada é validada pelo schema TSF antes de aparecer aqui.</p>
             </div>
           </div>
         )}
@@ -326,7 +329,7 @@ export function Studio({ scene: initialScene, project, canGenerate, signedIn, fo
           {tab === "scene" && <SceneInfo scene={scene} />}
           {/* o assistente e a gestão do projeto guardam estado (texto digitado, geração em andamento): ficam montados, só ocultos */}
           <div hidden={tab !== "ai"}>
-            <AiAssistant project={project ?? null} canGenerate={canGenerate} signedIn={signedIn} hasScene={!!scene} onScene={setScene} />
+            <AiAssistant project={project ?? null} canGenerate={canGenerate} signedIn={signedIn} hasScene={!!scene} generation={generation ?? null} onScene={setScene} />
           </div>
           {project?.mine && <div hidden={tab !== "project"}><ProjectPanel projectId={project.id} onTitle={setTitle} /></div>}
         </div>
@@ -558,11 +561,15 @@ function SceneInfo({ scene }: { scene: TechnatomyScene | null }) {
 /* ------------------------------------------------------------------ assistente de IA */
 interface JobStep { step: string; status: string; detail: unknown }
 interface PastJob { id: string; status: string; mode: string; prompt: string; error: string | null; created_at: string }
-function AiAssistant({ project, canGenerate, signedIn, hasScene, onScene }: {
-  project: { id: string; title: string; mine: boolean } | null; canGenerate: boolean; signedIn: boolean; hasScene: boolean; onScene: (s: TechnatomyScene) => void;
+function AiAssistant({ project, canGenerate, signedIn, hasScene, generation, onScene }: {
+  project: { id: string; title: string; mine: boolean } | null; canGenerate: boolean; signedIn: boolean; hasScene: boolean;
+  generation: GenerationOptions | null; onScene: (s: TechnatomyScene) => void;
 }) {
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<"create" | "refine">(hasScene ? "refine" : "create");
+  const profiles = generation?.profiles ?? [];
+  // começa no perfil padrão do sistema; se ele estiver desabilitado, no mais leve da lista
+  const [profile, setProfile] = useState<string | null>(() => profiles.find((p) => p.id === generation?.defaultProfile)?.id ?? profiles[0]?.id ?? null);
   const [job, setJob] = useState<{ id: string; status: string; error?: string | null } | null>(null);
   const [steps, setSteps] = useState<JobStep[]>([]);
   const [err, setErr] = useState<{ message: string; code?: string } | null>(null);
@@ -615,11 +622,16 @@ function AiAssistant({ project, canGenerate, signedIn, hasScene, onScene }: {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault(); setErr(null); setSteps([]);
-    const r = await api<{ jobId: string }>(`/api/projects/${project.id}/generate`, { body: { prompt, mode } });
+    const r = await api<{ jobId: string }>(`/api/projects/${project.id}/generate`, { body: { prompt, mode, ...(profile ? { profile } : {}) } });
     if (!r.ok) { setErr({ message: r.data.message ?? "Não foi possível enfileirar a geração.", code: r.data.error }); return; }
     setJob({ id: r.data.jobId, status: "queued" });
   };
   const running = job && !["succeeded", "failed", "cancelled"].includes(job.status);
+  // sem nenhum perfil habilitado não há o que enviar: o servidor recusaria o pedido
+  const noProfile = generation !== null && profiles.length === 0;
+  // arredonda para baixo: o texto nunca promete mais tempo do que o ambiente dá
+  const limit = generation?.timeLimitSeconds;
+  const limitText = limit ? (limit >= 60 ? `cerca de ${Math.floor(limit / 60)} min` : "menos de 1 min") : null;
   return (
     <div className="space-y-4 text-sm">
       <form onSubmit={submit} className="space-y-3">
@@ -635,7 +647,28 @@ function AiAssistant({ project, canGenerate, signedIn, hasScene, onScene }: {
             <label key={m} className="flex items-center gap-1.5"><input type="radio" name="mode" checked={mode === m} onChange={() => setMode(m)} disabled={m === "refine" && !hasScene} />{m === "create" ? "Criar do zero" : "Refinar a cena atual"}</label>
           ))}
         </fieldset>
-        <button disabled={!!running || prompt.trim().length < 3} className="flex w-full items-center justify-center gap-2 rounded-md bg-[var(--tn-accent)] px-3 py-2 font-medium text-[var(--tn-on-accent)] disabled:opacity-50">
+        {generation && (
+          <fieldset>
+            <legend className="text-xs font-semibold uppercase tracking-wider text-[var(--tn-text-muted)]">Perfil</legend>
+            {noProfile ? <p className="mt-2 text-[var(--tn-text-muted)]">Nenhum perfil de geração está habilitado, por isso não é possível gerar agora. Só um administrador pode habilitar um perfil; a seção Perfis de geração do Control Center mostra o estado de cada um. <Link href="/admin?tab=profiles" className="underline">Abrir o Control Center</Link></p> : (
+              <div className="mt-2 grid gap-2">
+                {profiles.map((p) => (
+                  <label key={p.id} className={`flex items-start gap-2 rounded-md border p-2.5 ${profile === p.id ? "border-[var(--tn-accent)] bg-[var(--tn-surface-3)]" : "border-[var(--tn-border)] hover:border-[var(--tn-border-input)]"}`}>
+                    <input type="radio" name="profile" checked={profile === p.id} onChange={() => setProfile(p.id)} className="mt-0.5" />
+                    <span className="min-w-0">
+                      <span className="block font-medium">{p.name}</span>
+                      <span className="mt-0.5 block text-xs text-[var(--tn-text-muted)]">{p.modelName} · esforço {EFFORT_LABEL[p.effort] ?? p.effort}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {limitText !== null && !noProfile && (
+              <p className="mt-2 text-xs text-[var(--tn-text-subtle)]">Neste ambiente uma geração tem {limitText} para terminar. Se passar disso ela é interrompida, e o que já foi processado também consome créditos.</p>
+            )}
+          </fieldset>
+        )}
+        <button disabled={!!running || prompt.trim().length < 3 || noProfile} className="flex w-full items-center justify-center gap-2 rounded-md bg-[var(--tn-accent)] px-3 py-2 font-medium text-[var(--tn-on-accent)] disabled:opacity-50">
           {running ? <Loader2 size={15} className="animate-spin motion-reduce:animate-none" /> : <Sparkles size={15} />}{running ? "Gerando…" : "Gerar cena"}
         </button>
         <p className="text-xs text-[var(--tn-text-subtle)]">Cada geração consome créditos da API da Anthropic cadastrada no Control Center. A saída é um arquivo de dados (TSF) validado; nada gerado é executado como código.</p>
@@ -652,7 +685,7 @@ function AiAssistant({ project, canGenerate, signedIn, hasScene, onScene }: {
             {job.status === "succeeded" ? <CircleCheck size={15} className="text-[var(--tn-success)]" /> : job.status === "failed" ? <CircleAlert size={15} className="text-[var(--tn-danger)]" /> : <Loader2 size={15} className="animate-spin motion-reduce:animate-none" />}
             {JOB_LABEL[job.status] ?? job.status}
           </p>
-          {job.status === "queued" && <p className="mt-1 text-xs text-[var(--tn-text-muted)]">Aguardando um executor livre. Uma geração costuma levar de 1 a 4 minutos; você pode trocar de aba enquanto isso.</p>}
+          {job.status === "queued" && <p className="mt-1 text-xs text-[var(--tn-text-muted)]">Aguardando um executor livre. A geração não é instantânea; você pode trocar de aba enquanto isso.</p>}
           {job.error && <p className="mt-1 text-xs text-[var(--tn-danger)]">{job.error}</p>}
           {steps.length > 0 && (
             <ol className="mt-2 space-y-1 text-xs">
@@ -744,6 +777,7 @@ const REF_KIND: Record<string, string> = {
 };
 const JOB_LABEL: Record<string, string> = { queued: "Na fila", running: "Gerando", succeeded: "Cena gerada e validada", failed: "Falhou", cancelled: "Cancelado" };
 const STEP_LABEL: Record<string, string> = { running: "em andamento", ok: "ok", warning: "com aviso", error: "erro" };
+const EFFORT_LABEL: Record<string, string> = { low: "baixo", medium: "médio", high: "alto", xhigh: "muito alto", max: "máximo" };
 /** Nome legível de uma etapa do pipeline ("repair_1", "validate_2"…). */
 function stepName(step: string): string {
   const [base, n] = step.split("_");

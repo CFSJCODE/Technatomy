@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { asSystem, type Tx } from "../db";
 import { keyHint, redactSecrets, seal, unseal } from "../crypto/vault";
 import { audit } from "../audit";
+import { anthropicClient } from "./client";
 
 /**
  * Ciclo de vida da chave da Anthropic. A chave em claro só existe:
@@ -72,7 +73,7 @@ export interface TestResult { ok: boolean; mode: TestMode; latencyMs: number; de
 export async function testCredential(credentialId: string, mode: TestMode, actorId: string, ip?: string): Promise<TestResult> {
   const cred = await getActiveApiKey();
   if (!cred || cred.id !== credentialId) return { ok: false, mode, latencyMs: 0, detail: "Credencial inexistente ou revogada." };
-  const client = new Anthropic({ apiKey: cred.apiKey, timeout: 30_000, maxRetries: 1 });
+  const client = anthropicClient(cred.apiKey, { timeoutMs: 30_000, maxRetries: 1 });
   const t0 = Date.now();
   let result: TestResult;
   try {
@@ -104,24 +105,59 @@ export async function testCredential(credentialId: string, mode: TestMode, actor
 
 const e401 = (d: string) => d.startsWith("401");
 
-/** Mensagem de erro segura para exibir/logar (tipos de erro do SDK, sem segredos). */
-export function describeApiError(e: unknown): string {
-  if (e instanceof Anthropic.AuthenticationError) return "401 — chave inválida ou revogada na Anthropic.";
-  if (e instanceof Anthropic.PermissionDeniedError) return "403 — a chave não tem permissão para este recurso/modelo.";
-  if (e instanceof Anthropic.NotFoundError) return "404 — modelo ou recurso não encontrado para esta conta.";
-  if (e instanceof Anthropic.RateLimitError) return "429 — limite de taxa da Anthropic atingido.";
-  if (e instanceof Anthropic.APIConnectionTimeoutError) return "Tempo esgotado ao falar com a API.";
-  if (e instanceof Anthropic.APIUserAbortError || (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError"))) return "Tempo esgotado: a resposta passou do prazo desta execução.";
-  if (e instanceof Anthropic.APIConnectionError) return "Falha de conexão com a API da Anthropic.";
-  if (e instanceof Anthropic.APIError) return redactSecrets(`${e.status ?? "?"} — ${e.message}`).slice(0, 400);
-  return redactSecrets(String(e instanceof Error ? e.message : e)).slice(0, 400);
+/**
+ * Status HTTP equivalente a cada tipo de erro da API. Um erro que chega no meio de um stream (a resposta já
+ * tinha começado com 200) vem só com o tipo, sem status.
+ */
+const STATUS_BY_TYPE: Record<string, number> = {
+  invalid_request_error: 400, authentication_error: 401, billing_error: 402, permission_error: 403, not_found_error: 404,
+  conflict_error: 409, request_too_large: 413, rate_limit_error: 429, api_error: 500, timeout_error: 504, overloaded_error: 529,
+};
+
+export interface ApiFailure {
+  /** Texto seguro para exibir e registrar: sem segredos. */
+  message: string;
+  /** Vale tentar de novo mais tarde, sem mudar nada no pedido. */
+  retryable: boolean;
+  /** A chamada foi cortada por prazo. */
+  timedOut: boolean;
 }
+
+/**
+ * Classifica uma falha de chamada à API pelo status ou pelo tipo do erro — nunca pelo texto da mensagem da API,
+ * que é feito para leitura humana e pode mudar.
+ */
+export function classifyApiError(e: unknown): ApiFailure {
+  const failure = (message: string, retryable = false, timedOut = false): ApiFailure => ({ message, retryable, timedOut });
+  if (e instanceof Anthropic.APIConnectionTimeoutError) return failure("Tempo esgotado ao falar com a API.", true, true);
+  if (e instanceof Anthropic.APIUserAbortError || (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError"))) {
+    return failure("Tempo esgotado: a resposta passou do prazo desta execução.", true, true);
+  }
+  if (e instanceof Anthropic.APIConnectionError) return failure("Falha de conexão com a API da Anthropic.", true);
+  if (e instanceof Anthropic.APIError) {
+    const status = e.status ?? (e.type ? STATUS_BY_TYPE[e.type] : undefined);
+    const said = e.apiMessage ? ` A API informou: ${redactSecrets(e.apiMessage).slice(0, 240)}` : "";
+    switch (status) {
+      case 401: return failure("401 — chave inválida ou revogada na Anthropic.");
+      case 402: return failure(`402 — problema de cobrança ou pagamento na conta da Anthropic.${said}`);
+      case 403: return failure(`403 — a chave não tem permissão para este recurso/modelo.${said}`);
+      case 404: return failure("404 — modelo ou recurso não encontrado para esta conta.");
+      case 429: return failure("429 — limite de taxa da Anthropic atingido.", true);
+      case 529: return failure("529 — a API da Anthropic está sobrecarregada no momento.", true);
+    }
+    return failure(redactSecrets(`${status ?? "?"} — ${e.apiMessage ?? e.message}`).slice(0, 400), status !== undefined && status >= 500);
+  }
+  return failure(redactSecrets(String(e instanceof Error ? e.message : e)).slice(0, 400));
+}
+
+/** Mensagem de erro segura para exibir/logar (sem segredos). */
+export const describeApiError = (e: unknown): string => classifyApiError(e).message;
 
 /** Sincroniza ai_models com a Models API (limites reais da conta). Preços permanecem os cadastrados. */
 export async function syncModels(actorId: string): Promise<number> {
   const cred = await getActiveApiKey();
   if (!cred) throw new Error("Nenhuma chave ativa.");
-  const client = new Anthropic({ apiKey: cred.apiKey, timeout: 30_000, maxRetries: 1 });
+  const client = anthropicClient(cred.apiKey, { timeoutMs: 30_000, maxRetries: 1 });
   const models: { id: string; display_name: string; max_input_tokens?: number | null; max_tokens?: number | null }[] = [];
   for await (const m of client.models.list({ limit: 100 })) models.push(m as never);
   await asSystem(async (tx) => {

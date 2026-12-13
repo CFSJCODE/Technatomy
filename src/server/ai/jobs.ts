@@ -31,6 +31,9 @@ export async function enqueueGeneration(ctx: DbContext & { userId: string }, inp
     if (active.length) throw new HttpError(409, "job_active", "Já existe uma geração em andamento neste projeto.");
 
     const profile = input.profile ?? settings.defaultProfile;
+    // a RLS só mostra perfis habilitados a quem não é administrador; o filtro explícito vale para todos
+    const [known] = await tx`select 1 from generation_profiles where id = ${profile} and enabled`;
+    if (!known) throw new HttpError(400, "bad_profile", "Este perfil de geração não está disponível. Escolha outro.");
     const [job] = await tx<{ id: string }[]>`
       insert into generation_jobs (project_id, user_id, prompt, mode, base_version_id, profile)
       values (${project.id}, ${ctx.userId}, ${input.prompt}, ${input.mode}, ${input.mode === "refine" ? project.current_version_id : null}, ${profile})

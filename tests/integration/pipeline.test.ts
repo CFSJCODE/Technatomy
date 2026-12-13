@@ -1,16 +1,21 @@
 /**
  * Testa fila → worker → compilador → validador → versionamento contra Postgres real.
- * O PROVEDOR é um dublê de teste (ScriptedGenerator) que devolve respostas roteirizadas:
- * isto verifica a lógica do pipeline, NÃO a integração com a API da Anthropic
- * (essa só é verificável com uma chave real — ver docs/TESTING.md).
+ * O provedor é sempre um dublê de TESTE, em dois níveis:
+ *  - ScriptedGenerator: devolve resultados prontos; verifica a lógica do pipeline.
+ *  - o gerador real (SDK da Anthropic) apontado para um servidor local que imita a API
+ *    (tests/support/fake-anthropic.ts); verifica o que acontece com cada tipo de resposta e de erro da API.
+ * Nenhum dos dois chama a Anthropic: nada aqui prova que a API real aceita a requisição
+ * (isso só uma chamada com chave real mostra — ver docs/TESTING.md).
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { asSystem, withContext } from "@/server/db";
 import { enqueueGeneration, claimNextJob } from "@/server/ai/jobs";
 import { drainOne } from "@/server/ai/runner";
 import { storeCredential } from "@/server/ai/credentials";
+import { getGenerationOptions } from "@/server/ai/options";
 import { runGeneration, failJob } from "@/server/ai/pipeline";
-import type { GenerationRequest, GenerationResult, SceneGenerator } from "@/server/ai/generator";
+import { AnthropicSceneGenerator, type GenerationRequest, type GenerationResult, type SceneGenerator } from "@/server/ai/generator";
+import { messageEvents, startFakeAnthropic, writeApiError, writeSse, type FakeAnthropic } from "../support/fake-anthropic";
 import { seedReferenceData } from "@/server/seed";
 import { decompileScene } from "@/ai/compile";
 import { parseSceneOrThrow } from "@/scene/validate";
@@ -24,7 +29,7 @@ class ScriptedGenerator implements SceneGenerator {
   async generate(req: GenerationRequest): Promise<GenerationResult> {
     this.calls.push(req);
     const next = this.script.shift() ?? {};
-    return { output: null, stopReason: "end_turn", refusalCategory: null, servedModel: req.model, fallbackUsed: false,
+    return { output: null, formatError: null, stopReason: "end_turn", refusalCategory: null, servedModel: req.model, fallbackUsed: false,
       usage: { input: 1000, output: 2000, cacheRead: 0 }, latencyMs: 5, ...next };
   }
 }
@@ -43,9 +48,9 @@ beforeAll(async () => {
 });
 afterAll(closeDb);
 
-async function newProject() {
-  const [p] = await withContext({ userId: user, role: "editor" }, (tx) =>
-    tx<{ id: string }[]>`insert into projects (owner_id, title) values (${user}, 'Novo projeto') returning id`);
+async function newProject(owner = user) {
+  const [p] = await withContext({ userId: owner, role: "editor" }, (tx) =>
+    tx<{ id: string }[]>`insert into projects (owner_id, title) values (${owner}, 'Novo projeto') returning id`);
   return p!.id;
 }
 
@@ -114,6 +119,46 @@ describe("pipeline de geração", () => {
     await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "abc", mode: "create" });
     await expect(enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "abc", mode: "create" })).rejects.toThrow(/andamento/);
     await asSystem((tx) => tx`update generation_jobs set status = 'cancelled' where project_id = ${projectId}`);
+  });
+
+  it("recusa perfil desconhecido ou desabilitado (inclusive o padrão), sem criar job", async () => {
+    const projectId = await newProject();
+    const queue = (profile?: string) => enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "abc", mode: "create", ...(profile ? { profile } : {}) });
+    const setEnabled = (id: string, enabled: boolean) => asSystem((tx) => tx`update generation_profiles set enabled = ${enabled} where id = ${id}`);
+    await expect(queue("nao-existe")).rejects.toMatchObject({ status: 400, code: "bad_profile" });
+    await setEnabled("quick", false);
+    await expect(queue("quick")).rejects.toMatchObject({ status: 400, code: "bad_profile" });
+    await setEnabled("quick", true);
+    // sem perfil no pedido vale o padrão das configurações; se ele estiver desabilitado, o pedido também é recusado
+    await setEnabled("balanced", false);
+    await expect(queue()).rejects.toMatchObject({ status: 400, code: "bad_profile" });
+    await setEnabled("balanced", true);
+    expect(await asSystem((tx) => tx`select 1 from generation_jobs where project_id = ${projectId}`)).toHaveLength(0);
+  });
+
+  it("quem gera vê só os perfis habilitados, do mais leve ao mais pesado, e o limite de tempo do ambiente", async () => {
+    // contexto de editor: a leitura passa pela RLS (perfis e modelos habilitados), não pelo contexto de sistema
+    const read = () => withContext({ userId: user, role: "editor" }, (tx) => getGenerationOptions(tx));
+    const before = process.env.TECHNATOMY_JOB_RUNNER;
+    try {
+      process.env.TECHNATOMY_JOB_RUNNER = "worker";
+      expect(await read()).toEqual({
+        profiles: [
+          { id: "quick", name: "Rápido", modelName: "Claude Sonnet 5.5", effort: "low" },
+          { id: "balanced", name: "Equilibrado", modelName: "Claude Opus 5.5", effort: "medium" },
+          { id: "engineering", name: "Engenharia detalhada", modelName: "Claude Opus 5.5", effort: "high" },
+        ],
+        defaultProfile: "balanced", timeLimitSeconds: null,
+      });
+      // no modo inline (Vercel) a chamada tem o orçamento da função menos a folga para gravar o resultado
+      process.env.TECHNATOMY_JOB_RUNNER = "inline";
+      expect((await read()).timeLimitSeconds).toBe(258);
+      await asSystem((tx) => tx`update generation_profiles set enabled = false where id = 'engineering'`);
+      expect((await read()).profiles.map((p) => p.id)).toEqual(["quick", "balanced"]);
+    } finally {
+      await asSystem((tx) => tx`update generation_profiles set enabled = true where id = 'engineering'`);
+      if (before === undefined) delete process.env.TECHNATOMY_JOB_RUNNER; else process.env.TECHNATOMY_JOB_RUNNER = before;
+    }
   });
 
   it("recusa enfileirar sem chave da Anthropic cadastrada, sem criar job", async () => {
@@ -187,13 +232,11 @@ describe("executor inline (serverless)", () => {
     expect(j.error).toMatch(/não sobrou tempo para o reparo/);
   });
 
-  it("erro transitório devolve o job à fila e a execução seguinte conclui", async () => {
+  it("erro que não vem da API não é repetido: tentar de novo gastaria outra chamada sem motivo", async () => {
     const projectId = await newProject();
     const jobId = await enqueueGeneration({ userId: user, role: "editor" }, { projectId, prompt: "motor", mode: "create" });
-    await drainOne(async () => ({ generate: async () => { throw new Error("503 — sobrecarga"); } }));
-    expect(await status(jobId)).toMatchObject({ status: "queued", attempts: 1 });
-    await drainOne(async () => new ScriptedGenerator([{ output: good() }]));
-    expect(await status(jobId)).toMatchObject({ status: "succeeded", attempts: 2 });
+    await drainOne(async () => ({ generate: async () => { throw new Error("falha inesperada"); } }));
+    expect(await status(jobId)).toMatchObject({ status: "failed", attempts: 1, error: "falha inesperada" });
   });
 
   it("respeita o limite de gerações simultâneas ao reivindicar", async () => {
@@ -216,3 +259,150 @@ describe("executor inline (serverless)", () => {
   });
 });
 
+
+describe("SDK real contra a API simulada", () => {
+  let api: FakeAnthropic;
+  let author: string;   // usuário próprio: o limite diário de gerações por pessoa já foi gasto pelos testes acima
+  beforeAll(async () => {
+    api = await startFakeAnthropic();
+    author = await createUser("sdk@test.local", "editor");
+  });
+  afterAll(() => api.close());
+
+  const realGenerator = (opts: { timeoutMs: number; maxRetries: number }) => new AnthropicSceneGenerator(FAKE_KEY, { ...opts, baseURL: api.url });
+  const make = async (opts: { timeoutMs: number; maxRetries: number }) => realGenerator(opts);
+  const enqueue = async (prompt = "motor BLDC") => {
+    const projectId = await newProject(author);
+    return { projectId, jobId: await enqueueGeneration({ userId: author, role: "editor" }, { projectId, prompt, mode: "create" }) };
+  };
+  const jobRow = async (jobId: string) => (await asSystem((tx) => tx<{ status: string; error: string | null; attempts: number }[]>`select status, error, attempts from generation_jobs where id = ${jobId}`))[0]!;
+  const usageRows = (jobId: string) => asSystem((tx) => tx<{ model: string; input: number; output: number; cache: number; cost: string; ok: boolean; error: string | null }[]>`
+    select model, input_tokens as input, output_tokens as output, cache_read_tokens as cache, cost_usd::text as cost, ok, error from usage_events where job_id = ${jobId} order by created_at, id`);
+  const sceneText = () => JSON.stringify(good());
+
+  it("geração completa: grava a versão e o consumo que a API informou", async () => {
+    const { jobId, projectId } = await enqueue();
+    api.reply({ blocks: [{ type: "thinking" }, { type: "text", text: sceneText() }], stopReason: "end_turn", usage: { input: 5000, cacheCreation: 300, cacheRead: 2000, output: 9000 } });
+    expect(await drainOne(make)).toBe(jobId);
+    expect(await jobRow(jobId)).toMatchObject({ status: "succeeded", attempts: 1, error: null });
+    const [u, ...rest] = await usageRows(jobId);
+    expect(rest).toHaveLength(0);
+    expect(u).toMatchObject({ model: "claude-opus-5-5", input: 5300, output: 9000, cache: 2000, ok: true, error: null });
+    expect(Number(u!.cost)).toBeCloseTo((5300 * 4 + 9000 * 20 + 2000 * 4 * 0.1) / 1e6, 6);
+    const versions = await asSystem((tx) => tx<{ version: number }[]>`select version from scene_versions where project_id = ${projectId}`);
+    expect(versions).toEqual([{ version: 1 }]);
+    // o pedido leva o prompt do banco seguido das convenções de saída, e o texto do usuário cercado
+    const sent = api.requests.at(-1)!.body;
+    expect(sent.system[0].text).toContain("FORMATO DE SAÍDA");
+    expect(sent.messages[0].content).toContain("motor BLDC");
+    expect(sent.max_tokens).toBe(32000);
+  });
+
+  it("o perfil escolhido no pedido define o modelo, o esforço e o teto de tokens da chamada, e o preço do custo", async () => {
+    const projectId = await newProject(author);
+    const jobId = await enqueueGeneration({ userId: author, role: "editor" }, { projectId, prompt: "motor BLDC", mode: "create", profile: "quick" });
+    api.reply({ model: "claude-sonnet-5-5", blocks: [{ type: "text", text: sceneText() }], stopReason: "end_turn", usage: { input: 3000, output: 4000 } });
+    expect(await drainOne(make)).toBe(jobId);
+    expect(await jobRow(jobId)).toMatchObject({ status: "succeeded", attempts: 1, error: null });
+    expect(api.requests.at(-1)!.body).toMatchObject({ model: "claude-sonnet-5-5", max_tokens: 16000, output_config: { effort: "low" } });
+    const [u, ...rest] = await usageRows(jobId);
+    expect(rest).toHaveLength(0);
+    expect(u).toMatchObject({ model: "claude-sonnet-5-5", input: 3000, output: 4000, ok: true });
+    expect(Number(u!.cost)).toBeCloseTo((3000 * 2 + 4000 * 10) / 1e6, 6);
+  });
+
+  it("resposta cortada por max_tokens: falha explicada, com os tokens cobrados registrados", async () => {
+    const { jobId, projectId } = await enqueue();
+    api.reply({ blocks: [{ type: "text", text: sceneText().slice(0, 900) }], stopReason: "max_tokens", usage: { input: 4000, output: 32000 } });
+    await drainOne(make);
+    const j = await jobRow(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toMatch(/excedeu o limite de tokens/);
+    const [u] = await usageRows(jobId);
+    expect(u).toMatchObject({ input: 4000, output: 32000, ok: false, error: "stop_reason=max_tokens" });
+    expect(Number(u!.cost)).toBeCloseTo((4000 * 4 + 32000 * 20) / 1e6, 6);
+    expect(await asSystem((tx) => tx`select 1 from scene_versions where project_id = ${projectId}`)).toHaveLength(0);
+  });
+
+  it("recusa em texto livre: falha explicada com a categoria, consumo registrado", async () => {
+    const { jobId } = await enqueue();
+    api.reply({ blocks: [{ type: "text", text: "Não posso ajudar com este pedido." }], stopReason: "refusal", refusalCategory: "cyber", usage: { input: 3000, output: 40 } });
+    await drainOne(make);
+    const j = await jobRow(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toMatch(/recusou este pedido \(categoria: cyber\)/);
+    expect((await usageRows(jobId))[0]).toMatchObject({ input: 3000, output: 40, ok: false });
+  });
+
+  it("resposta completa fora do formato: mostra o campo errado e registra o consumo", async () => {
+    const { jobId } = await enqueue();
+    const broken = good() as unknown as { components: Array<Record<string, unknown>> };
+    delete broken.components[0]!.category;
+    // resposta fora do formato não vai para o reparo automático: falha na primeira chamada, com o campo indicado
+    api.reply({ blocks: [{ type: "text", text: JSON.stringify(broken) }], stopReason: "end_turn", usage: { input: 3000, output: 7000 } });
+    await drainOne(make);
+    const j = await jobRow(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toMatch(/fora do formato da cena/);
+    expect(j.error).toContain("components.0.category");
+    expect((await usageRows(jobId))[0]).toMatchObject({ input: 3000, output: 7000, ok: false });
+  });
+
+  it("requisição recusada pela API (400): falha sem nova tentativa e mostra o que a API disse", async () => {
+    const { jobId } = await enqueue();
+    api.respond((_req, res) => writeApiError(res, 400, "invalid_request_error", "output_config.format.schema: Schema is too complex for compilation."));
+    await drainOne(make);
+    expect(await jobRow(jobId)).toMatchObject({ status: "failed", attempts: 1, error: "400 — output_config.format.schema: Schema is too complex for compilation." });
+    expect(await usageRows(jobId)).toMatchObject([{ input: 0, output: 0, ok: false }]);
+    expect(api.requests.filter((r) => r.body?.messages?.[0]?.content?.includes("motor BLDC")).length).toBeGreaterThan(0);
+  });
+
+  it("chave recusada (401): falha sem nova tentativa", async () => {
+    const { jobId } = await enqueue();
+    api.respond((_req, res) => writeApiError(res, 401, "authentication_error", "invalid x-api-key"));
+    await drainOne(make);
+    expect(await jobRow(jobId)).toMatchObject({ status: "failed", attempts: 1, error: "401 — chave inválida ou revogada na Anthropic." });
+  });
+
+  it("API sobrecarregada (529): o job volta à fila e a execução seguinte conclui", async () => {
+    const { jobId } = await enqueue();
+    api.respond((_req, res) => writeApiError(res, 529, "overloaded_error", "Overloaded"));
+    await drainOne(make);
+    expect(await jobRow(jobId)).toMatchObject({ status: "queued", attempts: 1, error: "529 — a API da Anthropic está sobrecarregada no momento." });
+    api.reply({ blocks: [{ type: "text", text: sceneText() }], stopReason: "end_turn" });
+    await drainOne(make);
+    expect(await jobRow(jobId)).toMatchObject({ status: "succeeded", attempts: 2, error: null });
+  });
+
+  it("erro de sobrecarga no meio da resposta: registra a entrada já cobrada e devolve o job à fila", async () => {
+    const { jobId } = await enqueue();
+    api.respond((_req, res) => writeSse(res, [
+      ...messageEvents({ blocks: [{ type: "text", text: sceneText() }], stopReason: "end_turn", usage: { input: 6100, cacheRead: 900 } }).slice(0, 3),
+      { type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+    ]));
+    await drainOne(make);
+    expect(await jobRow(jobId)).toMatchObject({ status: "queued", attempts: 1, error: "529 — a API da Anthropic está sobrecarregada no momento." });
+    const [u] = await usageRows(jobId);
+    expect(u).toMatchObject({ model: "claude-opus-5-5", input: 6100, cache: 900, ok: false });
+    expect(u!.error).toMatch(/^529 — .* Chamada interrompida: a saída já gerada também é cobrada/);
+    expect(Number(u!.cost)).toBeCloseTo((6100 * 4 + 900 * 4 * 0.1) / 1e6, 6);
+    await asSystem((tx) => tx`update generation_jobs set status = 'cancelled' where id = ${jobId}`);
+  });
+
+  it("resposta que não termina dentro do prazo: falha por tempo, com a entrada registrada, sem nova tentativa", async () => {
+    const { jobId } = await enqueue();
+    api.respond((_req, res) => writeSse(res, messageEvents({ blocks: [{ type: "text", text: sceneText() }], stopReason: "end_turn", usage: { input: 7000 } }), { stallAfter: 3 }));
+    const job = await claimNextJob("test");
+    expect(job?.id).toBe(jobId);
+    // o prazo real de uma função é de minutos; aqui a chamada recebe 400 ms para o teste não esperar
+    const real = realGenerator({ timeoutMs: 10_000, maxRetries: 0 });
+    const hurried: SceneGenerator = { generate: (req) => real.generate({ ...req, timeoutMs: 400 }) };
+    await runGeneration(job!, async () => hurried, { deadline: Date.now() + 120_000 }).catch((e) => failJob(job!, e));
+    const j = await jobRow(jobId);
+    expect(j.status).toBe("failed");
+    expect(j.error).toMatch(/tempo máximo/);
+    const [u] = await usageRows(jobId);
+    expect(u).toMatchObject({ input: 7000, ok: false });
+    expect(u!.error).toMatch(/^Tempo esgotado.*Chamada interrompida/);
+  });
+});

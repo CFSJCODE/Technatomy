@@ -10,7 +10,7 @@
 import { after } from "next/server";
 import { asSystem } from "../db";
 import { claimNextJob, recoverStaleJobs } from "./jobs";
-import { runGeneration, failJob, PipelineError } from "./pipeline";
+import { runGeneration, failJob, PipelineError, DEADLINE_MARGIN_MS } from "./pipeline";
 import { getActiveApiKey } from "./credentials";
 import { AnthropicSceneGenerator, type SceneGenerator } from "./generator";
 import { getAiSettings } from "./settings";
@@ -27,6 +27,12 @@ export function runnerMode(): RunnerMode {
 export const INLINE_MAX_DURATION_S = 300;
 /** Tempo de trabalho de uma execução: sobra margem para gravar o resultado antes do corte da plataforma. */
 const INLINE_BUDGET_MS = 270_000;
+/**
+ * Quanto tempo as chamadas ao modelo de uma geração têm, somadas, neste ambiente, em segundos (a primeira pode
+ * usar tudo; um reparo só começa com o que sobrar). null quando não há limite (worker dedicado).
+ */
+export const callTimeLimitSeconds = (): number | null =>
+  runnerMode() === "inline" ? Math.floor((INLINE_BUDGET_MS - DEADLINE_MARGIN_MS) / 1000) : null;
 /** Um job "running" há mais tempo que o maxDuration pertence a uma função que já foi encerrada. */
 export const INLINE_STALE_SECONDS = INLINE_MAX_DURATION_S + 30;
 

@@ -14,13 +14,13 @@ import { asSystem } from "../db";
 import { DEFAULT_PROMPTS, PROMPT_KEYS, renderPrompt } from "@/ai/prompts";
 import { compileGenerated, decompileScene } from "@/ai/compile";
 import { estimateCostUsd } from "@/ai/models";
-import type { GeneratedScene } from "@/ai/generation-schema";
+import { OUTPUT_CONVENTIONS, type GeneratedScene } from "@/ai/generation-schema";
 import { validateScene, type Issue } from "@/scene/validate";
 import { TechnatomyScene } from "@/scene/schema";
 import { getAiSettings } from "./settings";
 import { recordStep, type ClaimedJob } from "./jobs";
-import type { Effort, GenerationResult, SceneGenerator } from "./generator";
-import { describeApiError } from "./credentials";
+import { GenerationInterrupted, type Effort, type GenerationResult, type SceneGenerator, type Usage } from "./generator";
+import { classifyApiError } from "./credentials";
 import { redactSecrets } from "../crypto/vault";
 
 export class PipelineError extends Error {
@@ -38,15 +38,18 @@ async function loadPrompt(key: string): Promise<{ content: string; versionId: st
   return { content: def.content, versionId: null };
 }
 
-/** Neutraliza tentativas de fechar a tag de dados e "sair" do bloco do usuário. */
-const fence = (s: string) => s.replace(/<\/?(descricao_do_usuario|alteracao_pedida|cena_atual|problemas)>/gi, "[tag removida]");
+/**
+ * Neutraliza tentativas de fechar a tag de dados e "sair" do bloco. Vale para o texto do usuário e também para o
+ * que volta do modelo (cena anterior, mensagens do validador com nomes gerados): tudo isso é dado, não instrução.
+ */
+const fence = (s: string) => s.replace(/<\/?(descricao_do_usuario|alteracao_pedida|cena_atual|resposta_anterior|problemas)>/gi, "[tag removida]");
 
 export interface RunOptions {
   /** Instante (epoch ms) em que a execução precisa ter terminado. Ausente = sem limite (worker dedicado). */
   deadline?: number;
 }
 /** Folga para compilar, validar e gravar depois da última chamada ao modelo. */
-const DEADLINE_MARGIN_MS = 12_000;
+export const DEADLINE_MARGIN_MS = 12_000;
 /** Abaixo disso não vale iniciar uma chamada: ela seria cortada antes de terminar e ainda assim cobrada. */
 const MIN_CALL_MS = 25_000;
 const OUT_OF_TIME = "A geração passou do tempo máximo deste ambiente. Use um perfil mais rápido ou peça menos detalhes.";
@@ -75,6 +78,9 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
   });
 
   const generator = await makeGenerator({ timeoutMs: Math.min(settings.timeoutMs, Math.max(remaining(), MIN_CALL_MS)), maxRetries: settings.maxRetries });
+  // O prompt do banco define método e comportamento; a sintaxe de saída acompanha o schema e vem do código.
+  // O texto é o mesmo em toda chamada, então o cache de prompt do system continua valendo.
+  const system = `${ctx.system.content}\n\n${OUTPUT_CONVENTIONS}`;
 
   const call = async (step: string, user: string): Promise<GeneratedScene> =>
     recordStep(null, job.id, step, async () => {
@@ -82,21 +88,31 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
       if (budget < MIN_CALL_MS) throw new PipelineError(OUT_OF_TIME);
       let r: GenerationResult;
       try {
-        r = await generator.generate({ system: ctx.system.content, user, model: ctx.profile.model, effort: ctx.profile.effort, maxTokens: ctx.profile.max_tokens,
+        r = await generator.generate({ system, user, model: ctx.profile.model, effort: ctx.profile.effort, maxTokens: ctx.profile.max_tokens,
           ...(Number.isFinite(budget) ? { timeoutMs: budget } : {}) });
       } catch (e) {
-        const detail = describeApiError(e);
-        await logUsage(job, ctx.profile.model, null, 0, false, detail);
+        // Uma chamada cortada no meio já foi atendida e é cobrada: registra a entrada, que é o que dá para saber.
+        const cut = e instanceof GenerationInterrupted ? e : null;
+        const failure = classifyApiError(cut ? cut.original : e);
+        if (cut?.partialUsage) {
+          await logUsage(job, cut.servedModel ?? ctx.profile.model, cut.partialUsage, estimateCostUsd({ ...cut.partialUsage, output: 0 }, ctx.price), null, false,
+            `${failure.message} Chamada interrompida: a saída já gerada também é cobrada e não entra nesta estimativa.`);
+        } else {
+          await logUsage(job, ctx.profile.model, null, 0, null, false, failure.message);
+        }
         // Com prazo, repetir um pedido que estourou o tempo só gastaria de novo para estourar outra vez.
-        const timedOut = /^Tempo esgotado/.test(detail);
-        if (timedOut && opts.deadline !== undefined) throw new PipelineError(OUT_OF_TIME);
-        throw new PipelineError(detail, /^(429|5\d\d)|conexão|Tempo esgotado/.test(detail));
+        if (failure.timedOut && opts.deadline !== undefined) throw new PipelineError(OUT_OF_TIME);
+        throw new PipelineError(failure.message, failure.retryable);
       }
       const cost = estimateCostUsd(r.usage, ctx.price);
-      await logUsage(job, r.servedModel, r, cost, !!r.output, r.output ? null : `stop_reason=${r.stopReason}`);
+      await logUsage(job, r.servedModel, r.usage, cost, r.latencyMs, !!r.output, r.output ? null : r.formatError ?? `stop_reason=${r.stopReason}`);
       if (r.stopReason === "refusal") throw new PipelineError(`O modelo recusou este pedido (categoria: ${r.refusalCategory ?? "não informada"}). Reformule a descrição.`);
       if (r.stopReason === "max_tokens") throw new PipelineError("A cena excedeu o limite de tokens do perfil. Use um perfil com mais tokens ou peça menos detalhes.");
-      if (!r.output) throw new PipelineError(`Resposta sem saída estruturada válida (stop_reason=${r.stopReason}).`);
+      if (!r.output) {
+        throw new PipelineError(r.formatError
+          ? `O modelo respondeu fora do formato da cena (${r.formatError}). Tente gerar de novo.`
+          : `Resposta sem saída estruturada válida (stop_reason=${r.stopReason}).`);
+      }
       return {
         value: r.output,
         detail: { model: r.servedModel, fallbackUsed: r.fallbackUsed, inputTokens: r.usage.input, outputTokens: r.usage.output, cacheRead: r.usage.cacheRead, costUsd: cost, latencyMs: r.latencyMs, components: r.output.components.length },
@@ -133,7 +149,7 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
       throw new PipelineError(`A cena gerada tinha erros de validação e não sobrou tempo para o reparo automático neste ambiente: ${result.errors.slice(0, 3).map((e) => e.message).join("; ")}`);
     }
     const issues = result.errors.slice(0, 40).map((i: Issue) => `- [${i.code}] ${i.path}: ${i.message}`).join("\n");
-    const repairUser = `${renderPrompt(ctx.task.content, vars)}\n\n<resposta_anterior>\n${JSON.stringify(generated)}\n</resposta_anterior>\n\n${renderPrompt(ctx.repair.content, { issues })}`;
+    const repairUser = `${renderPrompt(ctx.task.content, vars)}\n\n<resposta_anterior>\n${fence(JSON.stringify(generated))}\n</resposta_anterior>\n\n${renderPrompt(ctx.repair.content, { issues: fence(issues) })}`;
     generated = await call(`repair_${attempt}`, repairUser);
     result = await compileAndValidate(generated, `validate_${attempt + 1}`);
   }
@@ -159,10 +175,10 @@ export async function runGeneration(job: ClaimedJob, makeGenerator: (settings: {
   });
 }
 
-async function logUsage(job: ClaimedJob, model: string, r: GenerationResult | null, cost: number, ok: boolean, error: string | null) {
+async function logUsage(job: ClaimedJob, model: string, usage: Usage | null, cost: number, latencyMs: number | null, ok: boolean, error: string | null) {
   await asSystem((tx) => tx`insert into usage_events (user_id, job_id, kind, model, input_tokens, output_tokens, cache_read_tokens, cost_usd, latency_ms, ok, error)
-    values (${job.user_id}, ${job.id}, ${job.mode === "refine" ? "refine" : "generation"}, ${model}, ${r?.usage.input ?? 0}, ${r?.usage.output ?? 0},
-      ${r?.usage.cacheRead ?? 0}, ${cost}, ${r?.latencyMs ?? null}, ${ok}, ${error ? redactSecrets(error).slice(0, 500) : null})`);
+    values (${job.user_id}, ${job.id}, ${job.mode === "refine" ? "refine" : "generation"}, ${model}, ${usage?.input ?? 0}, ${usage?.output ?? 0},
+      ${usage?.cacheRead ?? 0}, ${cost}, ${latencyMs}, ${ok}, ${error ? redactSecrets(error).slice(0, 500) : null})`);
 }
 
 /** Finaliza um job que falhou: reenfileira se o erro é transitório e há tentativas, senão marca failed. */

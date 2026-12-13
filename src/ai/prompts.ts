@@ -1,6 +1,7 @@
 /**
  * Prompts-base (versão 1). O seed grava estes textos em prompt_templates/prompt_versions;
- * a versão ATIVA no banco é a usada em produção (editável e versionada no /admin).
+ * a versão ATIVA no banco é a usada em produção (as tabelas guardam as versões; a edição pela tela do
+ * Control Center ainda não existe).
  * Prompts orientam a IA — a segurança e a validade vêm do schema, do compilador e do validador.
  *
  * As seções METODOLOGIA derivam das skills Anatomy (wheresryan22/anatomy, MIT) e Teardown
@@ -19,7 +20,7 @@ Você não escreve código, HTML ou shaders.
 
 CONVENÇÕES
 - Comprimentos em milímetros; ângulos em graus; sistema destro com +Z para cima.
-- position/rotation são relativas ao componente pai. A raiz é uma montagem (category "assembly", geometry null, parent null).
+- position/rotation são relativas ao componente pai. A raiz é uma montagem (category "assembly"), sem geometria própria e sem pai.
 - Cilindros, tubos, cones, toros, engrenagens, lathe e coil são construídos ao longo do eixo "axis", centrados na origem local
   (lathe: o perfil começa em z=0 local). box.size é o tamanho total.
 - Use "instances" para peças repetidas (parafusos, ímãs, aletas, pinos) em vez de repetir componentes.

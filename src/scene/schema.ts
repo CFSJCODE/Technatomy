@@ -1,7 +1,7 @@
 /**
  * Technatomy Scene Format (TSF) — representação intermediária versionada.
  *
- * Princípios (ver docs/AI_PIPELINE.md e ADR-0003):
+ * Princípios (ver docs/AI_PIPELINE.md):
  *  - A IA produz DADOS (este schema), nunca HTML/JS executável.
  *  - Um motor determinístico (src/engine) transforma TSF em geometria.
  *  - Todo número carrega sua natureza epistemológica (medido, datasheet, típico, estimado…).

@@ -15,6 +15,10 @@ const capPositions = at([[-19.4, -4.9], [-8.8, -5.2], [-17.8, 9.6], [-9.5, 8.4],
 const resistorPositions = at([[-10.4, -9.8], [-5.2, -9.8], [-14.4, -9.8], [-19.5, 3.4], [-19.5, 0.2]]);
 const castellationPositions = [-1, 1].flatMap((side) => Array.from({ length: 14 }, (_, k) => [2.4 + 1.27 * k, side * 9.2, 0] as V3));
 
+const viaPositions = at([
+  ...[-20, -16, -12, -8, -4, 0, 4, 8, 12, 16, 20, 24].flatMap((x) => [[x, 12.4], [x, -12.4]] as [number, number][]),
+  [-6.4, 2.4], [-6.4, -2.4], [-11, 1.6], [-16.8, -1.6], [-1.6, 5.6], [-1.6, -6.2],
+]);
 
 export const esp32Scene: TechnatomySceneInput = {
   tsf: "0.1",
@@ -65,6 +69,7 @@ export const esp32Scene: TechnatomySceneInput = {
     { id: "resistors-smd", name: "Resistores SMD", parent: "pcb", category: "electronic", function: "Limitam a corrente do LED e polarizam as linhas de reset e gravação.", geometry: { kind: "box", size: [2, 1.25, 0.55], bevel: 0.08 }, position: [0, 0, 1.075], instances: resistorPositions, material: "ceramic", color: "#17171b", explode: { distance: 0 }, confidence: 0.3, inferred: true },
     { id: "castellations", name: "Ilhas castelladas do módulo", parent: "pcb", category: "electrical", function: "Ilhas de solda que ligam o módulo à placa base.", geometry: { kind: "box", size: [0.8, 1.3, 0.05] }, position: [0, 0, 0.83], instances: castellationPositions, material: "brass", color: "#d9b44a", explode: { distance: 0 }, confidence: 0.3, inferred: true },
     { id: "silk-module", name: "Serigrafia do módulo", parent: "pcb", category: "structure", function: "Contorno impresso que indica onde o módulo é soldado.", geometry: { kind: "box", size: [27.5, 0.25, 0.03] }, position: [13.4, 0, 0.815], instances: [[0, 10.3, 0], [0, -10.3, 0]], material: "generic", color: "#e8ece9", explode: { distance: 0 }, confidence: 0.3, inferred: true },
+    { id: "vias", name: "Vias da PCB", parent: "pcb", category: "electrical", function: "Furos metalizados que levam o sinal ou o plano de terra de uma face à outra.", geometry: { kind: "cylinder", radius: 0.3, height: 0.04, axis: "z" }, position: [0, 0, 0.82], instances: viaPositions, material: "copper", color: "#c98a3c", explode: { distance: 0 }, confidence: 0.3, inferred: true },
     { id: "silk-edge", name: "Serigrafia da borda do módulo", parent: "pcb", category: "structure", function: "Marca o limite esquerdo do módulo.", geometry: { kind: "box", size: [0.25, 20.6, 0.03] }, position: [-0.5, 0, 0.815], material: "generic", color: "#e8ece9", explode: { distance: 0 }, confidence: 0.3, inferred: true },
     { id: "usb-slot", name: "Abertura do conector USB", parent: "usb", category: "electrical", function: "Fenda onde entra o plugue micro-USB.", geometry: { kind: "box", size: [0.3, 6.2, 1] }, position: [-2.9, 0, 0], material: "generic", color: "#07090c", explode: { distance: 0 }, confidence: 0.35, inferred: true },
     ...[-1, 1].flatMap((s) => [
@@ -121,5 +126,5 @@ export const esp32Scene: TechnatomySceneInput = {
   ],
   assumptions: ["Layout aproximado do formato DevKitC; posições de componentes passivos apenas ilustrativas.", "Ponte USB-UART CP2102 (algumas placas usam CH340)."],
   uncertainties: ["Posição exata de trilhas e componentes varia entre fabricantes de placas compatíveis."],
-  limitations: ["Capacitores, resistores, ilhas castelladas e serigrafia são ilustrativos (posição e valores não correspondem a um esquemático); demais passivos e diodos omitidos.", "O fluxo de energia é ilustrativo; não há simulação elétrica (SPICE)."],
+  limitations: ["Capacitores, resistores, vias, ilhas castelladas e serigrafia são ilustrativos (posição e valores não correspondem a um esquemático); demais passivos e diodos omitidos.", "O fluxo de energia é ilustrativo; não há simulação elétrica (SPICE)."],
 };
